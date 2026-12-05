@@ -30,14 +30,20 @@
 
 Ledger 负责保存成果与材料。Local Hand 已提供归档接入；P 已实际保存并按准确版本读回候选成果供验收，K 已实际保存、读取知识材料，并接通 P 的知识采用、使用反馈及明确学习候选投递。各组件分别管理自己的业务状态。
 
-| 组件 | 主要职责与本仓关系 |
-| --- | --- |
-| **infra-artifact-ledger** | 保存稳定身份、不可变版本、实际内容与来源关系，支持准确读回、校验和快照恢复 |
-| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 执行任务并返回结果；其可选 `local-hand-archive` 已能把成功封存的结果保存到 Ledger，再按准确版本读回；原任务状态仍由 Local Hand 管理 |
-| [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 已接入的生产消费者：经归档适配保存候选成果，按指定版本读回、核对实际内容并用于验收；生产推进与运行记录由 P 管理 |
-| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 已接入的知识消费者：通过公共接口保存、读取原始材料并核对准确版本；材料支撑候选、明确审查、采用和反馈，知识状态由 K 管理 |
+| 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
+| --- | --- | --- |
+| **infra-artifact-ledger** | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 本仓拥有内容和版本记录；内容准确不等于知识正确或业务采用 |
+| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 执行获准机器任务，返回原任务状态、结果与封存证据 | 已有可选归档适配，保存成功封存成果并按准确版本读回；执行状态归 Local Hand |
+| [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 已通过归档适配保存和读取候选成果用于验收；生产推进归 P |
+| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | 已通过公共接口保存和读取知识材料；知识准入及使用记录归 K |
+| [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 通过宿主内容端口组合调用事实与准确输入/输出；两者记录分责，不假定跨存储原子提交 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划由宿主适配保存原材料、实际生成结果及稿件依据；新组件尚未实现或接入 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划引用 Ledger 准确版本表达证据和依赖；定义含义和采用决定仍归业务层，接入待实现 |
+| [local-llm-cross-platform-benchmark](https://github.com/kongbu0621/local-llm-cross-platform-benchmark) | 保存限定条件下的模型实测、质量与性能记录及可复现依据 | 可供应用引用明确版本的评测材料；本仓不解释质量结论，专用接入未实现 |
 
 这些使用方通过公共接口接入，各自保留自己的业务状态。其他应用也可独立使用 Ledger，无需安装 Local Hand、P 或 K；成果保存成功不代表生产验收通过或知识已经准入。
+
+新增的 Wiki 与语义关系为设计接缝，不能继承其他组件的验收结论。业务应用拥有材料权限、内容修订与采用规则；业务领域定义具体语义。Wiki 核心计划单向使用语义组件的轻量合同，组件分仓不要求独立服务、重复数据库或共享可变业务状态。
 
 ## 在应用中的位置
 

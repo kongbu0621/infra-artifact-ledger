@@ -205,6 +205,43 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 
 升级或软件回退前核对 [兼容表](COMPATIBILITY.md)，不直接降级数据库或复制变化中的 SQLite 文件。首个 alpha 没有旧版升级/降级兼容通过声明；未验证的平台仍保持未验证。
 
+### 外部大文件与清单的恢复边界
+
+先按实际字节数核对单个 Blob，再核对版本闭包和传输总量。举例来说，按总码率 10 Mbit/s 估算，60 秒约为 75,000,000 bytes（71.5 MiB），超过单 Blob 限额。准确大小以最终文件为准。拆成多个 Blob 仍受版本闭包和整包上限约束，A1 不提供自动分片或重组。
+
+如果应用在外部保管大文件，可以把**描述文件的业务清单本身**作为普通 Blob 保存。清单可以记录外部不可变对象的定位信息、字节数、摘要算法和摘要。外部版本、保留期限、权限和备份由相应保管方维护。不要把路径或摘要当作 Artifact 身份，也不要把外部对象登记成已有本地载荷的 Blob。业务清单内容不扩展公共 metadata 或 A1 Manifest 字段。
+
+恢复时分两步核验，分别记录结果。
+
+1. 按 Artifact 和 Version 取回清单并校验清单字节。Ledger 快照只覆盖实际纳入快照的内容。
+2. 在原工作目录不可用的条件下，从独立备份恢复对应外部对象，逐项核对版本、长度和摘要。同路径替换成等长文件、对象丢失或读取被拒时，都不能报告外部文件恢复成功。清单可读与外部对象可取回应分别展示。
+
+**单 Blob 边界复核。** 在源码根目录用项目解释器运行以下片段。它在内存中构造合成字节并调用[内部校验函数](../src/infra_artifact_ledger/validation.py#L512-L519)，不写 Ledger 或外部存储。
+
+```python
+import sys
+sys.path.insert(0, "src")
+from infra_artifact_ledger.errors import LedgerError
+from infra_artifact_ledger.fingerprint import digest_bytes
+from infra_artifact_ledger.validation import check_payload
+
+for size, expected in [(67108864, "OK"), (67108865, "RESOURCE_LIMIT")]:
+    data = bytes(size)
+    blob = dict(blob_ref="blob:sample", byte_length=size,
+                digest=digest_bytes(data), payload_availability="available")
+    try:
+        check_payload(blob, data)
+    except LedgerError as error:
+        outcome = error.code
+    else:
+        outcome = "OK"
+    assert outcome == expected
+    print(size, outcome)
+    del data
+```
+
+2026-12-12 在源码 `9067cad10d232067804fb4e7c90b652eee8832a0` 上复核，67,108,864 bytes 通过，增加 1 byte 返回 `RESOURCE_LIMIT`。这里只验证合成载荷的校验边界，未执行写入、导出、快照或外部恢复。
+
 ## 9. P5 接入验收
 
 以下是接入验收清单。当前库与 CLI 合成报告闭环、实际资源阈值已有执行；最终源提交对应的完整结果和仍未证明事项统一见 [验证记录](A1_VALIDATION.md)，不以本指南存在代替通过。

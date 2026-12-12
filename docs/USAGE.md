@@ -74,7 +74,7 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" tests/test_response_boundaries.py
 "$LEDGER_VENV/bin/python" -I "$LEDGER_SRC/tests/installed_walkthrough.py" --repo "$LEDGER_SRC"
 ```
 
-最后一条命令读取报告示例的合成输入，实际调用已安装 CLI，并执行本文的 Python 代码块；程序断言库来自消费者 venv，没有从 checkout 的 `src` 导入。该次 walkthrough 包含 25 次 CLI 调用；它读取文档作为测试输入，不使生产运行依赖源码仓库。每次复现自行保存输出与退出码，准确执行版本以验证记录为准。
+最后一条命令读取报告示例的合成输入，实际调用已安装 CLI，并[执行第一个 Python 代码块](../tests/installed_walkthrough.py#L116-L125)（第 4 节库示例）；程序断言库来自消费者 venv，没有从 checkout 的 `src` 导入。第 8 节的单 Blob 示例须从源码根目录单独运行。该次 walkthrough 包含 25 次 CLI 调用；它读取文档作为测试输入，不使生产运行依赖源码仓库。每次复现自行保存输出与退出码，准确执行版本以验证记录为准。
 
 | 次序 | 消费者动作 | 使用既有操作及确认点 |
 |---|---|---|
@@ -213,8 +213,10 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 
 恢复时分两步核验，分别记录结果。
 
-1. 按 Artifact 和 Version 取回清单并校验清单字节。Ledger 快照只覆盖实际纳入快照的内容。
+1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L145-L150) 取指定 Version，核对 `artifact_id`，沿 `content_root_ref` 找到内容根。直接指向 Blob 时取该 `blob_ref`，指向 [Manifest](INTERFACE_PROFILE.md#22-七类记录) 时按准确 `entry_key` 找到目标 Blob。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L186-L189) 读取业务清单，和恢复前独立保留的预期清单摘要核对。只知道一个可读的 BlobRef，不能证明它属于指定版本。
 2. 在原工作目录不可用的条件下，从独立备份恢复对应外部对象，先核对保管方、对象标识与不可变版本，再核对取回字节的长度和摘要。同路径替换成等长文件、对象丢失或读取被拒时，都不能报告外部文件恢复成功。清单可读与外部对象可取回应分别展示。
+
+**先验证选对了清单。** 在两份独立合成库中故意复用相同的 Artifact、Version、ContentRoot 和 Blob 标识，让第二版清单分别指向 `rev-2` 和 `rev-9`。分别导入空库后，两个库都能通过自检，两份清单等长但摘要不同。尝试把冲突包再导入首个恢复库得到 `IDENTITY_CONFLICT`，原内容保留。此例模拟选错库。调用方仍须按[身份约定](INTERFACE_PROFILE.md#1-版本身份与能力边界)分配不冲突的标识。若缺少可信的原始绑定，只能说明所读副本内部一致。
 
 **清单校验通过后，还要核对外部对象。** 合成示例使用 A1 导出、导入一份只包含业务清单的 Ledger，再由调用方提供六种外部对象读回结果。清单固定指向 `item-7` 的 `rev-2`，字节为 `sample-A`（UTF-8、无换行）。每次 Ledger 自检和清单读回都成功。外部判断由应用负责，以下条件可用于复查。
 
@@ -229,7 +231,7 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 
 **整库恢复和单文件限额应分别验证。** [快照容量用例](../tests/test_snapshot_resources.py#L318-L380)把 6 个 64 MiB 和 1 个单字节载荷分别写入多个版本。整库已验证载荷为 384 MiB + 1 byte。A1 整包导出返回 `RESOURCE_LIMIT`，同一库在 A2 的独立限额内可创建快照、恢复并逐项读回。此例为合成逻辑验证，文件系统分类由测试替身提供，未验证实际存储设备。单 Blob 仍受 64 MiB 限制。外部清单引用的文件仍由保管方单独恢复。
 
-**单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L512-L519)也生效。以下第五个样例保持长度合规但替换等长内容。
+**单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L512-L519)也生效。最后两例分别只改变内容或只改变声明长度，避免两个条件同时失败掩盖漏检。
 
 ```python
 import hashlib
@@ -265,9 +267,10 @@ check(bytes(limit), limit, ("OK", None))
 check(bytes(limit + 1), limit + 1, ("RESOURCE_LIMIT", "blob.byte_length"))
 check(bytes(limit + 1), limit, ("RESOURCE_LIMIT", "payload"))
 check(b"B", 1, ("INTEGRITY_FAILURE", "payload.blob:sample"), original=b"A")
+check(b"A", 2, ("INTEGRITY_FAILURE", "payload.blob:sample"))
 ```
 
-2026-12-12 在源码 `9067cad10d232067804fb4e7c90b652eee8832a0` 上复核。上限前一字节和等于上限均通过。后两种超限都返回 `RESOURCE_LIMIT`，出错位置不同。等长内容替换返回 `INTEGRITY_FAILURE`。位置仅用于锁定该版本的内部检查路径。显式异常在 Python 优化模式下仍会报告不符。
+2026-12-12 在源码 `9067cad10d232067804fb4e7c90b652eee8832a0` 上复核。上限前一字节和等于上限均通过。后两种超限都返回 `RESOURCE_LIMIT`，出错位置不同。等长内容替换、摘要正确但长度不符均返回 `INTEGRITY_FAILURE`。位置仅用于锁定该版本的内部检查路径。显式异常在 Python 优化模式下仍会报告不符。
 
 示例只做内存校验。公共写入、读回、超限后状态不变、复用 Blob 时的闭包总量及导出边界另由 [实际容量测试](../tests/test_resources.py) 在临时合成库中覆盖。外部大文件的保管与恢复仍需应用另验。
 

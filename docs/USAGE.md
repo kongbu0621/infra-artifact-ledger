@@ -216,31 +216,47 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 1. 按 Artifact 和 Version 取回清单并校验清单字节。Ledger 快照只覆盖实际纳入快照的内容。
 2. 在原工作目录不可用的条件下，从独立备份恢复对应外部对象，逐项核对版本、长度和摘要。同路径替换成等长文件、对象丢失或读取被拒时，都不能报告外部文件恢复成功。清单可读与外部对象可取回应分别展示。
 
-**单 Blob 边界复核。** 在源码根目录用项目解释器运行以下片段。它在内存中构造合成字节并调用[内部校验函数](../src/infra_artifact_ledger/validation.py#L512-L519)，不写 Ledger 或外部存储。
+**单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L512-L519)也生效。以下第五个样例保持长度合规但替换等长内容。
 
 ```python
+import hashlib
 import sys
-sys.path.insert(0, "src")
-from infra_artifact_ledger.errors import LedgerError
-from infra_artifact_ledger.fingerprint import digest_bytes
-from infra_artifact_ledger.validation import check_payload
+from pathlib import Path
 
-for size, expected in [(67108864, "OK"), (67108865, "RESOURCE_LIMIT")]:
-    data = bytes(size)
-    blob = dict(blob_ref="blob:sample", byte_length=size,
-                digest=digest_bytes(data), payload_availability="available")
+src = Path("src").resolve(strict=True)
+sys.path.insert(0, str(src))
+from infra_artifact_ledger import LedgerError, validation
+
+if Path(validation.__file__).resolve() != src / "infra_artifact_ledger/validation.py":
+    raise RuntimeError("Expected the source checkout")
+
+limit = 64 * 1024 * 1024
+
+def check(data, declared, expected, original=None):
+    content = data if original is None else original
+    digest = dict(algorithm="sha256", value=hashlib.sha256(content).hexdigest())
+    blob = dict(blob_ref="blob:sample", byte_length=declared, digest=digest,
+                payload_availability="available")
     try:
-        check_payload(blob, data)
+        validation.check_payload(blob, data)
     except LedgerError as error:
-        outcome = error.code
+        got = error.code, error.details["location"]
     else:
-        outcome = "OK"
-    assert outcome == expected
-    print(size, outcome)
-    del data
+        got = ("OK", None)
+    if got != expected:
+        raise RuntimeError((declared, len(data), expected, got))
+    print(declared, len(data), got)
+
+check(bytes(limit - 1), limit - 1, ("OK", None))
+check(bytes(limit), limit, ("OK", None))
+check(bytes(limit + 1), limit + 1, ("RESOURCE_LIMIT", "blob.byte_length"))
+check(bytes(limit + 1), limit, ("RESOURCE_LIMIT", "payload"))
+check(b"B", 1, ("INTEGRITY_FAILURE", "payload.blob:sample"), original=b"A")
 ```
 
-2026-12-12 在源码 `9067cad10d232067804fb4e7c90b652eee8832a0` 上复核，67,108,864 bytes 通过，增加 1 byte 返回 `RESOURCE_LIMIT`。这里只验证合成载荷的校验边界，未执行写入、导出、快照或外部恢复。
+2026-12-12 在源码 `9067cad10d232067804fb4e7c90b652eee8832a0` 上复核。上限前一字节和等于上限均通过。后两种超限都返回 `RESOURCE_LIMIT`，出错位置不同。等长内容替换返回 `INTEGRITY_FAILURE`。位置仅用于锁定该版本的内部检查路径。显式异常在 Python 优化模式下仍会报告不符。
+
+示例只做内存校验。公共写入、读回、超限后状态不变、复用 Blob 时的闭包总量及导出边界另由 [实际容量测试](../tests/test_resources.py) 在临时合成库中覆盖。外部大文件的保管与恢复仍需应用另验。
 
 ## 9. P5 接入验收
 

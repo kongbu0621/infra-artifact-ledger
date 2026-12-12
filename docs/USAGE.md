@@ -216,6 +216,18 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L145-L150) 取指定 Version，核对 `artifact_id`，沿 `content_root_ref` 找到内容根。直接指向 Blob 时取该 `blob_ref`，指向 [Manifest](INTERFACE_PROFILE.md#22-七类记录) 时按准确 `entry_key` 找到目标 Blob。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L186-L189) 读取业务清单，和恢复前独立保留的预期清单摘要核对。只知道一个可读的 BlobRef，不能证明它属于指定版本。
 2. 在原工作目录不可用的条件下，从独立备份恢复对应外部对象，先核对保管方、对象标识与不可变版本，再核对取回字节的长度和摘要。同路径替换成等长文件、对象丢失或读取被拒时，都不能报告外部文件恢复成功。清单可读与外部对象可取回应分别展示。
 
+**不同摘要有不同的核验对象。** 经 A2 快照恢复时，先用[创建时独立保存的摘要](A2_USAGE.md#2-准备目录数据库和摘要)核对归档及恢复库，再查业务清单。多个字段都可为 SHA-256，不能因格式相同而混用。
+
+| 核验对象 | 应比对的内容 |
+| --- | --- |
+| A2 快照 | `verify`、`restore` 的 `expected_manifest_sha256` 对应快照的 `manifest.json` |
+| 恢复出的数据库 | 在消费者写入前，用 `check_restore` 的 `expected_database_sha256` 核对数据库文件 |
+| A1 Manifest（使用时） | [条目摘要](INTERFACE_PROFILE.md#24-状态闭包)覆盖有序 entries 的规范表示，不覆盖各 Blob 实际内容 |
+| 业务清单 Blob | 与预期清单的原始字节摘要核对，解析后才取得外部对象信息 |
+| 外部对象 | 另取指定对象版本的实际字节，按业务清单中的算法、长度和摘要检查 |
+
+在临时合成库中创建、校验并恢复快照，交叉检查 A2 的 `verify` 和 `check_restore`。每个入口传入相应摘要时通过，分别误用其余四种摘要时均返回 `INTEGRITY_FAILURE`。此例使用文件系统分类替身。若恢复返回 `PUBLICATION_UNKNOWN` 或丢失响应，按[失败处理](A2_USAGE.md#6-失败后怎么做)保留目标与原记录，在原路径核对。事后 `check_restore` 成功只能证明当次核对的状态，不能追认此前发布成功，也不表示外部文件已恢复。
+
 **先验证选对了清单。** 在两份独立合成库中故意复用相同的 Artifact、Version、ContentRoot 和 Blob 标识，让第二版清单分别指向 `rev-2` 和 `rev-9`。分别导入空库后，两个库都能通过自检，两份清单等长但摘要不同。尝试把冲突包再导入首个恢复库得到 `IDENTITY_CONFLICT`，原内容保留。此例模拟选错库。调用方仍须按[身份约定](INTERFACE_PROFILE.md#1-版本身份与能力边界)分配不冲突的标识。若缺少可信的原始绑定，只能说明所读副本内部一致。
 
 **清单校验通过后，还要核对外部对象。** 合成示例使用 A1 导出、导入一份只包含业务清单的 Ledger，再由调用方提供六种外部对象读回结果。清单固定指向 `item-7` 的 `rev-2`，字节为 `sample-A`（UTF-8、无换行）。每次 Ledger 自检和清单读回都成功。外部判断由应用负责，以下条件可用于复查。

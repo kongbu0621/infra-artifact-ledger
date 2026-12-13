@@ -80,6 +80,8 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" tests/test_response_boundaries.py
 
 脚本还用已安装的 Python 库查询每次成功写入的幂等记录，按原请求重算指纹，核对操作身份、结果引用和时间。导入指纹使用原包中解码后的完整 metadata。导入后再逐一核对目标库内的三个历史操作和本次导入记录。这些库查询单独执行，不计入 CLI 次数。
 
+源库和目标库的历史若同时漏掉同一条来源关系，两份结果仍会相等。脚本按原请求逐条读取 Artifact、Version 和 ProvenanceLink，核对各自的字段，保留各条记录自己的登记时间，再按[接口约定](INTERFACE_PROFILE.md#4-拟议-python-与-cli-表面)的 ID 顺序检查库和 CLI 的完整历史。
+
 | 次序 | 消费者动作 | 使用既有操作及确认点 |
 |---|---|---|
 | 1 | 初始化新的 Ledger | `initialize` / `init`；已存在目标拒绝。以后用 `open` 或命令的 `--db` 指向既有目标 |
@@ -105,6 +107,11 @@ import json
 from pathlib import Path
 from infra_artifact_ledger import initialize, open as open_ledger
 
+def matches_record(stored, original):
+    timestamp = stored.get("recorded_at")
+    return (isinstance(timestamp, str) and bool(timestamp)
+            and stored == dict(original, recorded_at=timestamp))
+
 def check_first_write(ledger, request, result, kind, ref):
     req = json.loads(request)
     operation = ledger.get_operation(req["idempotency_scope_ref"], kind, req["idempotency_key"])
@@ -114,6 +121,9 @@ def check_first_write(ledger, request, result, kind, ref):
                 "recorded_at": saved["recorded_at"], "replayed": False}
     if saved["result_ref"] != ref or result != expected or result.get("replayed") is not False:
         raise RuntimeError(f"Unexpected write response for {ref}")
+    original = req["body"]["artifact" if kind == "create_artifact" else "version"]
+    if not matches_record(operation["result"], original):
+        raise RuntimeError(f"Stored result differs from request for {ref}")
 
 create_request = Path("create-report.json").read_bytes()
 artifact_id = json.loads(create_request)["body"]["artifact"]["artifact_id"]
@@ -129,23 +139,35 @@ for label in ("v1", "v2"):
         raise RuntimeError(f"Unexpected report or parent for {label}")
     if data != f"Quarterly report {label}\n".encode("ascii"):
         raise RuntimeError(f"Unexpected sample bytes for {label}")
-    inputs.append((request, version, root, data))
+    if root["kind"] != "blob" or root["content_root_ref"] != version["content_root_ref"]:
+        raise RuntimeError(f"Unexpected content root for {label}")
+    inputs.append((request, body, data))
     parents = [version["version_id"]]
+
+v1, v2 = (body["version"]["version_id"] for _, body, _ in inputs)
+first, second = (body["provenance_links"] for _, body, _ in inputs)
+derived = {"namespace": "demo", "relation_id": "derived_from", "relation_version": "1"}
+if (first or len(second) != 1 or second[0]["subject_version_ref"] != v2
+        or second[0]["relation_ref"] != derived
+        or second[0]["object"] != {"kind": "artifact_version", "ref": v1}):
+    raise RuntimeError("Expected v2 to be derived from v1")
 
 with initialize("python-source.sqlite") as ledger:
     created = ledger.execute(create_request)
     check_first_write(ledger, create_request, created, "create_artifact", artifact_id)
-    for request, expected, root, data in inputs:
-        result = ledger.execute(request, payloads={root["blob_ref"]: data})
-        check_first_write(ledger, request, result, "append_version", expected["version_id"])
+    for request, body, data in inputs:
+        blob_ref = body["content_roots"][0]["blob_ref"]
+        result = ledger.execute(request, payloads={blob_ref: data})
+        check_first_write(ledger, request, result, "append_version", body["version"]["version_id"])
 
 with open_ledger("python-source.sqlite") as ledger:
-    for _, expected, expected_root, data in inputs:
+    for _, body, data in inputs:
+        expected = body["version"]
         version = ledger.get_record("version", expected["version_id"])
-        if any(version[key] != value for key, value in expected.items()):
+        if not matches_record(version, expected):
             raise RuntimeError("Version does not match the original request")
         root = ledger.get_record("content_root", version["content_root_ref"])
-        if root["kind"] != "blob" or root != expected_root:
+        if root["kind"] != "blob" or [root] != body["content_roots"]:
             raise RuntimeError("Unexpected content root or BlobRef")
         if ledger.read_blob(root["blob_ref"]) != data:
             raise RuntimeError("Report bytes differ")
@@ -156,13 +178,9 @@ with open_ledger("python-source.sqlite") as ledger:
     if (any(type(n) is not int for n in (*verification["counts"].values(), *totals))
             or verification["counts"] != counts or totals != (2, 40)):
         raise RuntimeError("Incomplete two-version report")
-    v1, v2 = (expected["version_id"] for _, expected, _, _ in inputs)
     links = ledger.get_history(artifact_id)["provenance_links"]
-    derived = {"namespace": "demo", "relation_id": "derived_from", "relation_version": "1"}
-    if (len(links) != 1 or links[0]["subject_version_ref"] != v2
-            or links[0]["relation_ref"] != derived
-            or links[0]["object"] != {"kind": "artifact_version", "ref": v1}):
-        raise RuntimeError("Expected v2 to be derived from v1")
+    if len(links) != 1 or not matches_record(links[0], second[0]):
+        raise RuntimeError("Stored provenance differs from the original request")
 ```
 
 本例在新库中创建一份报告并追加两个版本。每次按原操作查询，核对回执中的结果引用、时间和布尔值 `replayed=false`。正常恢复时，原请求返回 `replayed=true` 仍可表示成功，按 §6 核对。两个版本、40 字节、父引用和 `derived_from` 来源关系是[这份合成报告](REUSE_EXAMPLE.md#5-精确读取与内容核对)的预期。只看总数会漏掉父引用缺失的情况。

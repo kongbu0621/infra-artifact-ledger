@@ -59,6 +59,29 @@ def write_report_inputs(report: Path, work: Path) -> dict[str, bytes]:
     return inputs
 
 
+def report_history(ledger, artifact, bodies):
+    """Build the expected history from the original requests and individually read records."""
+    def read(kind, field, original):
+        stored = ledger.get_record(kind, original[field])
+        timestamp = stored.get("recorded_at")
+        if not isinstance(timestamp, str) or not timestamp or stored != dict(original, recorded_at=timestamp):
+            raise AssertionError(f"Stored {kind} differs from request: {original[field]}")
+        return stored
+
+    versions, links = [], []
+    for body in bodies:
+        versions.append(read("version", "version_id", body["version"]))
+        links.extend(read("provenance_link", "provenance_id", link) for link in body["provenance_links"])
+    expected = {
+        "artifact": read("artifact", "artifact_id", artifact),
+        "versions": sorted(versions, key=lambda v: v["version_id"]),
+        "provenance_links": sorted(links, key=lambda link: link["provenance_id"]),
+    }
+    if ledger.get_history(artifact["artifact_id"]) != expected:
+        raise AssertionError("Library history differs from the individual report records")
+    return expected
+
+
 def read_report(cli, database, version, body, output):
     """Follow the selected version in this database, checking the original append."""
     if any(version[key] != value for key, value in body["version"].items()):
@@ -166,14 +189,23 @@ def main() -> None:
             response = cli("write", "--db", "source.sqlite", "--request", f"append-v{number}.json",
                            "--payload-map", f"payload-v{number}.json")
         original = response
+        artifact = json.loads(inputs["create-report.json"])["body"]["artifact"]
+        artifact_id = artifact["artifact_id"]
         bodies = {n: json.loads(inputs[f"append-v{n}.json"])["body"] for n in reports}
+        with library.open(work / "source.sqlite") as ledger:
+            history = report_history(ledger, artifact, bodies.values())
+        assert operations["create-report.json"]["result"] == history["artifact"]
+        versions = {v["version_id"]: v for v in history["versions"]}
         for number, body in bodies.items():
+            version_id = body["version"]["version_id"]
             version = cli("get", "--db", "source.sqlite", "--kind", "version",
-                          "--id", body["version"]["version_id"])["data"]
+                          "--id", version_id)["data"]
+            assert version == versions[version_id] == operations[f"append-v{number}.json"]["result"], version_id
             output = f"read-v{number}.txt"
             read_report(cli, "source.sqlite", version, body, output)
             assert (work / output).read_bytes() == reports[number]
-        history = cli("history", "--db", "source.sqlite", "--artifact-id", "artifact:quarterly-001")["data"]
+        source_history = cli("history", "--db", "source.sqlite", "--artifact-id", artifact_id)["data"]
+        assert source_history == history, "Source CLI history differs from the original report records"
         source = cli("verify", "--db", "source.sqlite")["data"]
         check_summary(source)
         replay = cli("write", "--db", "source.sqlite", "--request", "append-v2.json",
@@ -194,15 +226,16 @@ def main() -> None:
                        "--package", "package.json", "--descriptor", "descriptor.json")
         receipt = cli(*import_args, bundle=bundle)
         assert cli(*import_args, replayed=True, bundle=bundle) == dict(receipt, replayed=True)
-        copied = cli("history", "--db", "destination.sqlite", "--artifact-id", "artifact:quarterly-001")["data"]
-        assert copied == history
+        copied = cli("history", "--db", "destination.sqlite", "--artifact-id", artifact_id)["data"]
+        assert copied == history, "Imported CLI history differs from the original report records"
         assert cli("operation", "--db", "destination.sqlite", "--request", "query-v2.json")["data"] == query
         with library.open(work / "destination.sqlite") as ledger:
+            assert report_history(ledger, artifact, bodies.values()) == history
             for name, recorded in operations.items():
                 assert operation(ledger, json.loads(inputs[name])) == recorded
         imported = cli("get", "--db", "destination.sqlite", "--kind", "import_receipt", "--id", receipt["result_ref"])["data"]
         assert imported == operations["import-report.json"]["result"]
-        assert imported["imported_artifact_refs"] == ["artifact:quarterly-001"]
+        assert imported["imported_artifact_refs"] == [artifact_id]
         versions = {v["version_id"]: v for v in copied["versions"]}
         for number, body in bodies.items():
             output = f"copied-v{number}.txt"

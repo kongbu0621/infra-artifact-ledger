@@ -105,12 +105,47 @@ class ReportExamples(unittest.TestCase):
         self.run_example(self.library, "Unexpected report or parent", ("-OO",))
         self.assertFalse((self.work / "python-source.sqlite").exists())
 
-    def test_provenance_with_correct_counts_but_wrong_relation(self):
+    def test_provenance_checked_before_creating_the_database(self):
         second = self.work / "append-v2.json"
         request = json.loads(second.read_bytes())
-        request["body"]["provenance_links"][0]["relation_ref"]["namespace"] = "other"
-        second.write_text(json.dumps(request), encoding="utf-8")
-        self.run_example(self.library, "Expected v2 to be derived from v1", ("-OO",))
+        link, = request["body"]["provenance_links"]
+        wrong_relation = dict(link, relation_ref=dict(link["relation_ref"], namespace="other"))
+        wrong_target = dict(link, object=dict(link["object"], ref=request["body"]["version"]["version_id"]))
+        for links in ([], [wrong_relation], [wrong_target], [link, dict(link, provenance_id="link:extra")]):
+            with self.subTest(links=links):
+                request["body"]["provenance_links"] = links
+                second.write_text(json.dumps(request), encoding="utf-8")
+                self.run_example(self.library, "Expected v2 to be derived from v1", ("-OO",))
+                self.assertFalse((self.work / "python-source.sqlite").exists())
+
+    def test_history_must_match_individual_records_and_original_requests(self):
+        def body(name):
+            return json.loads((self.work / name).read_bytes())["body"]
+
+        artifact = body("create-report.json")["artifact"]
+        bodies = [body(f"append-v{n}.json") for n in (1, 2)]
+        timestamp = "2026-09-20T00:00:00Z"
+        versions = [dict(b["version"], recorded_at=timestamp) for b in bodies]
+        link = dict(bodies[1]["provenance_links"][0], recorded_at=timestamp)
+        expected = dict(artifact=dict(artifact, recorded_at=timestamp), versions=versions, provenance_links=[link])
+        records = {v["version_id"]: v for v in versions}
+        records[artifact["artifact_id"]] = expected["artifact"]
+        records[link["provenance_id"]] = link
+        ledger = Mock()
+        ledger.get_record.side_effect = lambda kind, key: records[key]
+        ledger.get_history.return_value = expected
+        # History is ordered by ID, independently of the order of the requests.
+        self.assertEqual(walkthrough.report_history(ledger, artifact, reversed(bodies)), expected)
+        for change in (dict(provenance_links=[]), dict(versions=versions[::-1]), dict(versions=versions*2)):
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, "Library history"):
+                ledger.get_history.return_value = dict(expected, **change)
+                walkthrough.report_history(ledger, artifact, bodies)
+        # Both reads agree but neither matches the original append.
+        altered = dict(link, object=dict(link["object"], ref=versions[1]["version_id"]))
+        records[link["provenance_id"]] = altered
+        ledger.get_history.return_value = dict(expected, provenance_links=[altered])
+        with self.assertRaisesRegex(AssertionError, "Stored provenance_link"):
+            walkthrough.report_history(ledger, artifact, bodies)
 
     def test_optimized_library_example(self):
         self.run_example(self.library, flags=("-OO",))

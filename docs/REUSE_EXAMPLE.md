@@ -237,6 +237,13 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 "$LEDGER_VENV/bin/artifact-ledger" history --db destination.sqlite --artifact-id artifact:quarterly-001
 "$LEDGER_VENV/bin/artifact-ledger" get --db destination.sqlite --kind import_receipt --id receipt:quarterly-copy-001
 "$LEDGER_VENV/bin/artifact-ledger" operation --db destination.sqlite --request query-v2.json
+"$LEDGER_VENV/bin/artifact-ledger" get --db destination.sqlite --kind content_root --id root:quarterly-001-v1
+"$LEDGER_VENV/bin/artifact-ledger" get --db destination.sqlite --kind content_root --id root:quarterly-001-v2
+```
+
+读文件前先核对目标库的引用。按 `history` 中的 Version ID 找到各自的 `content_root_ref`，再把两次 `get` 返回的内容根逐一与原 append 请求比较。只有标识、`kind` 和 `blob_ref` 都相符，才用相应的 BlobRef 读取。命令中列出的是本例的预期值。若两个内容根交换了指向，版本历史和按已知 BlobRef 取得的文件仍可能完全相同，按版本取回的报告却会颠倒。
+
+```sh
 "$LEDGER_VENV/bin/artifact-ledger" read-blob --db destination.sqlite --blob-ref blob:quarterly-001-v1 --output copied-v1.txt
 "$LEDGER_VENV/bin/artifact-ledger" read-blob --db destination.sqlite --blob-ref blob:quarterly-001-v2 --output copied-v2.txt
 "$LEDGER_VENV/bin/artifact-ledger" verify --db destination.sqlite
@@ -263,6 +270,6 @@ PY
 
 ## 8. 此示例的验收边界
 
-A1 的确切软件 SHA、wheel 摘要、Python/SQLite 版本、命令/退出码、关键响应和前后计数见 [验证记录](A1_VALIDATION.md)。`tests/installed_walkthrough.py` 从本文提取七份 JSON 输入，执行 25 次已安装 CLI 调用，并运行 USAGE 的实际 Python 代码块；复现命令见 USAGE。其他故障与边界测试分别留证，本教程自身不覆盖全部失败模型。
+A1 的历史软件 SHA、wheel 摘要、Python/SQLite 版本、命令/退出码、关键响应和前后计数见 [验证记录](A1_VALIDATION.md)。当前 `tests/installed_walkthrough.py` 从本文提取七份 JSON 输入，执行 27 次已安装 CLI 调用，并运行接入指南第 4 节的 Python 代码块。复现命令见[接入指南 §3](USAGE.md#3-从安装准备到第一次读回)。其他故障与边界测试分别留证，本教程自身不覆盖全部失败模型。
 
 这说明普通业务程序怎样独立复用同一组件和搬运格式。单机同实现的往返不证明真实 NAS 恢复、多个消费者采用、跨厂商替换或第二实现兼容；这些分别由 A2、A3、A4 取得独立证据。

@@ -74,7 +74,9 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" tests/test_response_boundaries.py
 "$LEDGER_VENV/bin/python" -I "$LEDGER_SRC/tests/installed_walkthrough.py" --repo "$LEDGER_SRC"
 ```
 
-最后一条命令读取报告示例的合成输入，实际调用已安装 CLI，并[执行第一个 Python 代码块](../tests/installed_walkthrough.py#L116-L125)（第 4 节库示例）；程序断言库来自消费者 venv，没有从 checkout 的 `src` 导入。第 8 节的单 Blob 示例须从源码根目录单独运行。该次 walkthrough 包含 25 次 CLI 调用；它读取文档作为测试输入，不使生产运行依赖源码仓库。每次复现自行保存输出与退出码，准确执行版本以验证记录为准。
+最后一条命令运行指定 checkout 的[安装验收脚本](../tests/installed_walkthrough.py)。脚本检查库来自消费者 venv，调用已安装的 CLI，并执行下方第 4 节库示例。第 8 节的单 Blob 示例须从源码根目录单独运行。文档仅用于测试，生产运行无需源码仓库。
+
+历史验收记录中的 25 次 CLI 调用对应当时的脚本。当前脚本直接保存教程中七份 JSON 代码块的内容，保留重复字段等输入错误供接口识别。它在[导入后](REUSE_EXAMPLE.md#7-完整导出再导入新的-ledger)增加两次目标库内容根查询，共 27 次 CLI 调用。复现时分别记录脚本提交、安装版本、输出和退出码。
 
 | 次序 | 消费者动作 | 使用既有操作及确认点 |
 |---|---|---|

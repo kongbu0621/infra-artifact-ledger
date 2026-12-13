@@ -247,6 +247,18 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 
 **零字节也有载荷。** 同轮用新空 Blob 验证 [A1 写入](#4-python-与跨语言调用约定)。漏传对应条目返回 `INVALID_INPUT`，传入一个非空字节返回 `INTEGRITY_FAILURE`，两次均未提交。随后在原请求中传入对应的 `b""`，写入、重放、导出、导入和空内容读回均成功。重放时 `replayed` 从 `false` 变成 `true`，`result_ref` 和 `recorded_at` 不变。按[接口约定](INTERFACE_PROFILE.md#3-资源限额)，声明长度须为整数。判断存在性时应单独检查是否取得内容，再核对字节数及摘要。
 
+**首次写入和已提交后的重放有不同前提。** 对同一份声明空 Blob 的 append 请求，固定原请求字节、作用域和幂等键。左列结果取自首次成功前，右列取自成功后关闭并重开原库。源码和独立安装各跑一遍，均只有一个版本。
+
+| 传给 `execute` 的 `payloads` | 首次写入 | 原成功请求重放 |
+| --- | --- | --- |
+| 省略参数或传 `None` | `INVALID_INPUT` | `INVALID_INPUT` |
+| 空映射 `{}` | `INVALID_INPUT`，新 Blob 缺少内容 | `COMMITTED`，`replayed=true`，核验库内已有内容 |
+| 对应键传入空 `bytearray` 或 `memoryview` | `INVALID_INPUT` | `INVALID_INPUT` |
+| 对应键传入 `b"x"` | `INTEGRITY_FAILURE` | `INTEGRITY_FAILURE` |
+| 对应键传入 `b""` | `COMMITTED`，`replayed=false` | `COMMITTED`，`replayed=true` |
+
+[输入校验](../src/infra_artifact_ledger/service.py#L314-L346)可能在查历史操作前就拒绝本次调用。此时 `not_committed` 只描述这次尝试，原成功记录仍可查到。按[原操作](../src/infra_artifact_ledger/service.py#L163-L175)核对 `idempotency_record.request_fingerprint`，再比对写入回执的 `result_ref` 和 `recorded_at`，并读回空字节。[重放检查](../src/infra_artifact_ledger/service.py#L482-L491)会校验已存内容。响应丢失时仍应保存并重放完整原输入，不能假定首次写入已成功。
+
 **整库恢复和单文件限额应分别验证。** [快照容量用例](../tests/test_snapshot_resources.py#L318-L380)把 6 个 64 MiB 和 1 个单字节载荷分别写入多个版本。整库已验证载荷为 384 MiB + 1 byte。A1 整包导出返回 `RESOURCE_LIMIT`，同一库在 A2 的独立限额内可创建快照、恢复并逐项读回。此例为合成逻辑验证，文件系统分类由测试替身提供，未验证实际存储设备。单 Blob 仍受 64 MiB 限制。外部清单引用的文件仍由保管方单独恢复。
 
 **单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L512-L519)也生效。最后两例分别只改变内容或只改变声明长度，避免两个条件同时失败掩盖漏检。

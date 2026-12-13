@@ -6,6 +6,7 @@ the repository's src directory to sys.path or implement any Ledger behavior.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import importlib.metadata
 import json
@@ -15,6 +16,29 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+
+
+def encoded(value):
+    """Independent encoding for the report's fixed A1 JSON shapes."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+
+
+def cli_response(raw):
+    # str.splitlines() treats legal characters within JSON strings as delimiters.
+    result = json.loads(raw.decode("utf-8"))
+    if raw != encoded(result) + b"\n":
+        raise AssertionError("Expected one canonical UTF-8 JSON response with a final LF")
+    return result
+
+
+def check_summary(actual, *, imported=False):
+    counts = dict(artifacts=1, versions=2, content_roots=2, blobs=2, manifests=0,
+                  provenance_links=1, idempotency_records=4 if imported else 3,
+                  import_receipts=1 if imported else 0)
+    expected = dict(counts=counts, verified_byte_length=40, verified_blob_count=2)
+    if encoded(actual) != encoded(expected):
+        raise AssertionError("Unexpected report verification counts")
 
 
 def write_report_inputs(report: Path, work: Path) -> dict[str, bytes]:
@@ -43,10 +67,19 @@ def read_report(cli, database, version, body, output):
                "--id", version["content_root_ref"])["data"]
     if root["kind"] != "blob" or [root] != body["content_roots"]:
         raise AssertionError(f"Unexpected content root for {version['version_id']} in {database}")
-    cli("read-blob", "--db", database, "--blob-ref", root["blob_ref"], "--output", output)
+    data = cli("read-blob", "--db", database, "--blob-ref", root["blob_ref"], "--output", output)["data"]
+    blob, = body["blobs"]
+    expected = {key: blob[key] for key in ("blob_ref", "byte_length", "digest")}
+    if encoded(data) != encoded(expected):
+        raise AssertionError(f"Unexpected blob metadata for {version['version_id']} in {database}")
 
 
-def check_write_receipt(result, request, replayed):
+def operation(ledger, request):
+    return ledger.get_operation(request["idempotency_scope_ref"], request["operation_kind"],
+                                request["idempotency_key"])
+
+
+def check_write_receipt(result, request, replayed, saved):
     kind, body = request["operation_kind"], request["body"]
     if kind == "create_artifact":
         ref = body["artifact"]["artifact_id"]
@@ -56,13 +89,25 @@ def check_write_receipt(result, request, replayed):
         ref = body["import_receipt_id"]
     else:
         raise AssertionError(f"Unexpected operation: {kind}")
-    timestamp = result.get("recorded_at")
+    timestamp = saved["recorded_at"]
     expected = {"status": "COMMITTED", "commit_state": "committed", "operation_kind": kind,
                 "result_ref": ref, "recorded_at": timestamp, "replayed": replayed}
     # Dict equality alone treats integer 0/1 as False/True.
-    if (not isinstance(timestamp, str) or not timestamp or result != expected
+    if (not isinstance(timestamp, str) or not timestamp or saved["result_ref"] != ref or result != expected
             or result.get("replayed") is not replayed):
         raise AssertionError(f"Unexpected write response for {ref}")
+
+
+def check_operation(saved, request, bundle=None):
+    identity = {key: request[key] for key in ("idempotency_scope_ref", "operation_kind", "idempotency_key")}
+    semantic = {key: request[key] for key in ("contract_version", "idempotency_scope_ref", "operation_kind", "body")}
+    if request["operation_kind"] == "import_bundle":
+        if bundle is None:
+            raise AssertionError("Original import metadata is required")
+        semantic["body"] = dict(request["body"], bundle=bundle)
+    fingerprint = {"algorithm": "sha256", "value": hashlib.sha256(encoded(semantic)).hexdigest()}
+    if any(saved[k] != v for k, v in identity.items()) or saved["request_fingerprint"] != fingerprint:
+        raise AssertionError("Operation identity or fingerprint differs from the submitted request")
 
 
 def main() -> None:
@@ -85,22 +130,31 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="ledger-installed-consumer-") as temp:
         work = Path(temp)
         inputs = write_report_inputs(repo / "docs/REUSE_EXAMPLE.md", work)
+        operations = {}
         reports = {n: f"Quarterly report v{n}\n".encode() for n in (1, 2)}
         for number, data in reports.items():
             (work / f"report-v{number}.txt").write_bytes(data)
 
-        def cli(*argv: str, expected: int = 0, replayed: bool = False) -> dict:
+        def cli(*argv: str, expected: int = 0, replayed: bool = False, bundle=None) -> dict:
             # -I on the parent does not sanitize the child's environment.
             result = subprocess.run([sys.executable, "-I", str(executable), *argv], cwd=work,
-                                    capture_output=True, text=True, check=False)
+                                    capture_output=True, check=False)
             assert result.returncode == expected, (argv, result.returncode, result.stdout, result.stderr)
-            assert result.stdout.endswith("\n") and len(result.stdout.splitlines()) == 1, result.stdout
-            output = json.loads(result.stdout)
+            output = cli_response(result.stdout)
             if expected:
                 assert output["status"] == "ERROR" and output["commit_state"] == "not_committed"
             elif argv[0] == "write":
                 request_file = argv[argv.index("--request") + 1]
-                check_write_receipt(output, json.loads(inputs[request_file]), replayed)
+                request = json.loads(inputs[request_file])
+                with library.open(work / argv[argv.index("--db") + 1]) as ledger:
+                    recorded = operation(ledger, request)
+                saved = recorded["idempotency_record"]
+                check_write_receipt(output, request, replayed, saved)
+                check_operation(saved, request, bundle)
+                if replayed:
+                    assert recorded == operations[request_file]
+                else:
+                    operations[request_file] = recorded
             else:
                 assert output["status"] == "OK" and output["commit_state"] == "not_applicable"
             calls.append({"argv": list(argv), "exit": result.returncode, "status": output["status"]})
@@ -121,9 +175,7 @@ def main() -> None:
             assert (work / output).read_bytes() == reports[number]
         history = cli("history", "--db", "source.sqlite", "--artifact-id", "artifact:quarterly-001")["data"]
         source = cli("verify", "--db", "source.sqlite")["data"]
-        assert source["counts"] == dict(artifacts=1, versions=2, content_roots=2, blobs=2,
-                                       manifests=0, provenance_links=1, idempotency_records=3, import_receipts=0)
-        assert source["verified_byte_length"] == 40 and source["verified_blob_count"] == 2
+        check_summary(source)
         replay = cli("write", "--db", "source.sqlite", "--request", "append-v2.json",
                      "--payload-map", "payload-v2.json", replayed=True)
         assert replay == dict(original, replayed=True)
@@ -133,22 +185,23 @@ def main() -> None:
         rejected = cli("write", "--db", "source.sqlite", "--request", "conflict.json", expected=4)
         assert rejected["code"] == "IDEMPOTENCY_CONFLICT"
         query = cli("operation", "--db", "source.sqlite", "--request", "query-v2.json")["data"]
-        request = json.loads(inputs["append-v2.json"])
-        semantic = {key: request[key] for key in ("contract_version", "idempotency_scope_ref", "operation_kind", "body")}
-        digest = hashlib.sha256(json.dumps(semantic, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-        saved = query["idempotency_record"]
-        assert saved["request_fingerprint"] == {"algorithm": "sha256", "value": digest}
-        assert saved["result_ref"] == original["result_ref"] and saved["recorded_at"] == original["recorded_at"]
+        assert query == operations["append-v2.json"]
         cli("export", "--db", "source.sqlite", "--package", "package.json", "--descriptor", "descriptor.json")
+        package = json.loads((work / "package.json").read_bytes())
+        bundle = json.loads(base64.b64decode(package["metadata"]["data"], validate=True))
         cli("init", "--db", "destination.sqlite")
         import_args = ("write", "--db", "destination.sqlite", "--request", "import-report.json",
                        "--package", "package.json", "--descriptor", "descriptor.json")
-        receipt = cli(*import_args)
-        assert cli(*import_args, replayed=True) == dict(receipt, replayed=True)
+        receipt = cli(*import_args, bundle=bundle)
+        assert cli(*import_args, replayed=True, bundle=bundle) == dict(receipt, replayed=True)
         copied = cli("history", "--db", "destination.sqlite", "--artifact-id", "artifact:quarterly-001")["data"]
         assert copied == history
         assert cli("operation", "--db", "destination.sqlite", "--request", "query-v2.json")["data"] == query
+        with library.open(work / "destination.sqlite") as ledger:
+            for name, recorded in operations.items():
+                assert operation(ledger, json.loads(inputs[name])) == recorded
         imported = cli("get", "--db", "destination.sqlite", "--kind", "import_receipt", "--id", receipt["result_ref"])["data"]
+        assert imported == operations["import-report.json"]["result"]
         assert imported["imported_artifact_refs"] == ["artifact:quarterly-001"]
         versions = {v["version_id"]: v for v in copied["versions"]}
         for number, body in bodies.items():
@@ -158,8 +211,7 @@ def main() -> None:
             assert (work / output).read_bytes() == reports[number]
             assert (work / f"report-v{number}.txt").read_bytes() == reports[number]
         target = cli("verify", "--db", "destination.sqlite")["data"]
-        assert target["counts"] == dict(source["counts"], idempotency_records=4, import_receipts=1)
-        assert target["verified_byte_length"] == 40 and target["verified_blob_count"] == 2
+        check_summary(target, imported=True)
         # Run the actual library snippet from USAGE, in its separate database.
         usage = (repo / "docs/USAGE.md").read_text(encoding="utf-8")
         snippet = re.search(r"```python\n(.*?)\n```", usage, re.S)[1]
@@ -169,7 +221,7 @@ def main() -> None:
                              capture_output=True, text=True, check=False)
         assert run.returncode == 0, (run.stdout, run.stderr)
         with library.open(work / "python-source.sqlite") as ledger:
-            assert ledger.verify() == source
+            check_summary(ledger.verify())
         print(json.dumps({"result": "PASS", "python": sys.version.split()[0],
                           "sqlite": sqlite3.sqlite_version,
                           "package_version": importlib.metadata.version("infra-artifact-ledger"),

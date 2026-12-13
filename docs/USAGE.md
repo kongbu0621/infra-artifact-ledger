@@ -78,6 +78,8 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" tests/test_response_boundaries.py
 
 历史验收记录中的 25 次 CLI 调用对应当时的脚本。当前脚本直接保存教程中七份 JSON 代码块的内容，保留重复字段等输入错误供接口识别。它在[导入后](REUSE_EXAMPLE.md#7-完整导出再导入新的-ledger)增加两次目标库内容根查询，共 27 次 CLI 调用。复现时分别记录脚本提交、安装版本、输出和退出码。
 
+脚本还用已安装的 Python 库查询每次成功写入的幂等记录，按原请求重算指纹，核对操作身份、结果引用和时间。导入指纹使用原包中解码后的完整 metadata。导入后再逐一核对目标库内的三个历史操作和本次导入记录。这些库查询单独执行，不计入 CLI 次数。
+
 | 次序 | 消费者动作 | 使用既有操作及确认点 |
 |---|---|---|
 | 1 | 初始化新的 Ledger | `initialize` / `init`；已存在目标拒绝。以后用 `open` 或命令的 `--db` 指向既有目标 |
@@ -150,8 +152,9 @@ with open_ledger("python-source.sqlite") as ledger:
     verification = ledger.verify()
     counts = dict(artifacts=1, versions=2, content_roots=2, blobs=2, manifests=0,
                   provenance_links=1, idempotency_records=3, import_receipts=0)
-    if (verification["counts"] != counts or verification["verified_blob_count"] != 2
-            or verification["verified_byte_length"] != 40):
+    totals = (verification["verified_blob_count"], verification["verified_byte_length"])
+    if (any(type(n) is not int for n in (*verification["counts"].values(), *totals))
+            or verification["counts"] != counts or totals != (2, 40)):
         raise RuntimeError("Incomplete two-version report")
     v1, v2 = (expected["version_id"] for _, expected, _, _ in inputs)
     links = ledger.get_history(artifact_id)["provenance_links"]
@@ -181,7 +184,7 @@ Python `initialize` 和 CLI `init` 同样要求支持同目录硬链接及目录
 CLI 接入应按以下顺序处理结果：
 
 1. 分别捕获 stdout、stderr 和退出状态；同时消费两个输出通道，避免诊断输出阻塞进程。
-2. stdout 按接口规定解析为一行 UTF-8 JSON；stderr 是诊断信息，不拼入 JSON。实际 Blob 内容由 `read-blob` 写入显式输出文件。
+2. 按[接口 §4](INTERFACE_PROFILE.md#4-拟议-python-与-cli-表面)检查 stdout 的原始字节，要求一条紧凑 UTF-8 JSON 和结尾 LF。Python 的 `str.splitlines()` 还会拆开字符串内部合法的 U+0085、U+2028 和 U+2029，不能用它判断响应条数。stderr 单独保留。实际 Blob 内容由 `read-blob` 写入显式输出文件。
 3. 同时核对退出码、`status` 和 `commit_state`；成功写入为 `COMMITTED`，读取等操作为 `OK`，各字段形状见接口 §6。
 4. stdout 缺失、截断、解析失败或进程超时属于结果尚未取得；不能仅凭非零退出码推断写入未提交，转入原请求核对。
 

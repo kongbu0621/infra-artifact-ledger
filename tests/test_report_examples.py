@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import Mock
 
 if __package__:
-    from .installed_walkthrough import check_write_receipt, read_report, write_report_inputs
+    from . import installed_walkthrough as walkthrough
 else:
-    from installed_walkthrough import check_write_receipt, read_report, write_report_inputs
+    import installed_walkthrough as walkthrough
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +29,7 @@ class ReportInputs(unittest.TestCase):
                 work = Path(temp)
                 report = work / "report.md"
                 report.write_bytes(text.replace(first, sample, 1).replace("\n", newline).encode())
-                write_report_inputs(report, work)
+                walkthrough.write_report_inputs(report, work)
                 self.assertEqual((work / "create-report.json").read_bytes(),
                                  sample.replace("\n", newline).encode())
 
@@ -41,8 +41,30 @@ class ReportInputs(unittest.TestCase):
                 report = work / "report.md"
                 report.write_text(text.replace("`create-report.json`", f"`{replacement}`"), encoding="utf-8")
                 with self.assertRaises(ValueError):
-                    write_report_inputs(report, work)
+                    walkthrough.write_report_inputs(report, work)
                 self.assertEqual(list(work.iterdir()), [report])
+
+
+class ReportResponses(unittest.TestCase):
+    def test_unicode_line_separators_are_legal_inside_json_strings(self):
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            with self.subTest(separator=separator):
+                raw = ('{"idempotency_key":"left' + separator + 'right"}\n').encode()
+                self.assertEqual(walkthrough.cli_response(raw), {"idempotency_key": "left" + separator + "right"})
+
+    def test_response_bytes_must_match_the_single_canonical_line(self):
+        for raw in (b'{"a":1,"a":2}\n', b'{"a":2}\r\n', b'{"a":2}', b'{"a":2}\n\n'):
+            with self.subTest(raw=raw), self.assertRaises(AssertionError):
+                walkthrough.cli_response(raw)
+
+    def test_report_counts_require_integers(self):
+        counts = dict(artifacts=1, versions=2, content_roots=2, blobs=2, manifests=0,
+                      provenance_links=1, idempotency_records=3, import_receipts=0)
+        summary = dict(counts=counts, verified_byte_length=40, verified_blob_count=2)
+        walkthrough.check_summary(summary)
+        for change in ({"artifacts": True}, {"manifests": False}, {"versions": 2.0}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                walkthrough.check_summary(dict(summary, counts=dict(counts, **change)))
 
 
 class ReportExamples(unittest.TestCase):
@@ -59,7 +81,7 @@ class ReportExamples(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.work = Path(folder.name)
         self.run_example(self.prepare)
-        write_report_inputs(REPORT, self.work)
+        walkthrough.write_report_inputs(REPORT, self.work)
 
     def run_example(self, code, error=None, flags=()):
         # Import the source under test, independently of any installed wheel.
@@ -100,12 +122,14 @@ class ReportExamples(unittest.TestCase):
             result = dict(status="COMMITTED", commit_state="committed", operation_kind="import_bundle",
                           result_ref=request["body"]["import_receipt_id"],
                           recorded_at="2026-09-20T00:00:00Z", replayed=replayed)
-            check_write_receipt(result, request, replayed)
+            saved = {"recorded_at": result["recorded_at"], "result_ref": result["result_ref"]}
+            walkthrough.check_write_receipt(result, request, replayed, saved)
             for change in (dict(replayed=int(replayed)), dict(replayed=not replayed),
-                           dict(commit_state="unknown"), dict(recorded_at=None), dict(result_ref="other")):
+                           dict(commit_state="unknown"), dict(recorded_at=None), dict(result_ref="other"),
+                           dict(recorded_at="2026-09-20T00:00:01Z")):
                 with self.subTest(replayed=replayed, change=change):
                     with self.assertRaisesRegex(AssertionError, "Unexpected write response"):
-                        check_write_receipt(dict(result, **change), request, replayed)
+                        walkthrough.check_write_receipt(dict(result, **change), request, replayed, saved)
 
     def test_destination_root_points_to_the_other_report(self):
         first, second = (json.loads((self.work / f"append-v{n}.json").read_bytes())["body"]
@@ -115,9 +139,20 @@ class ReportExamples(unittest.TestCase):
         root = dict(first["content_roots"][0], blob_ref=other)
         cli = Mock(return_value={"data": root})
         with self.assertRaisesRegex(AssertionError, "Unexpected content root"):
-            read_report(cli, "destination.sqlite", version, first, "copied-v1.txt")
+            walkthrough.read_report(cli, "destination.sqlite", version, first, "copied-v1.txt")
         cli.assert_called_once_with("get", "--db", "destination.sqlite", "--kind", "content_root",
                                     "--id", version["content_root_ref"])
+
+    def test_blob_receipt_must_match_the_selected_append(self):
+        body = json.loads((self.work / "append-v1.json").read_bytes())["body"]
+        blob, = body["blobs"]
+        correct = {k: blob[k] for k in ("blob_ref", "byte_length", "digest")}
+        for change in (dict(blob_ref="blob:other"), dict(byte_length=20.0), dict(digest={})):
+            with self.subTest(change=change):
+                cli = Mock(side_effect=[{"data": body["content_roots"][0]},
+                                        {"data": dict(correct, **change)}])
+                with self.assertRaisesRegex(AssertionError, "Unexpected blob metadata"):
+                    walkthrough.read_report(cli, "source.sqlite", body["version"], body, "read-v1.txt")
 
     def test_readback_and_copy_check_against_known_bytes(self):
         for label in ("v1", "v2"):

@@ -25,7 +25,9 @@ PY
 "$LEDGER_VENV/bin/artifact-ledger" init --db source.sqlite
 ```
 
-这两个文件均为精确 UTF-8/ASCII，末尾只有一个 LF，无 BOM。不要用编辑器将 LF 改为 CRLF。下表摘要已独立计算，并在产品实际写入、指定版本读回和导入后逐字节比较；具体执行记录见验证记录。
+两次建库（此处的源库和 §7 的目标库）都要核对 `init` 的 `data`。预期为 `{"profile":"bounded-local-v0.1","storage_schema_version":1}`。这里的整数 1 是本地存储格式版本，交换文件的传输版本另行核对。
+
+这两个报告文件均为精确 UTF-8/ASCII，末尾只有一个 LF，无 BOM。不要用编辑器将 LF 改为 CRLF。下表摘要已独立计算，并在产品实际写入、指定版本读回和导入后逐字节比较；具体执行记录见验证记录。
 
 | 文件 | 原始字节长度 | SHA-256 |
 |---|---:|---|
@@ -214,10 +216,18 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 
 ```sh
 "$LEDGER_VENV/bin/artifact-ledger" export --db source.sqlite --package report-package.json --descriptor report-package-descriptor.json
-"$LEDGER_VENV/bin/artifact-ledger" init --db destination.sqlite
 ```
 
-预期 export 产生完整 package 和独立 descriptor，包含全部历史、原时间、成功幂等记录及两个 Blob 的 bytes。保留这两份原始文件，不手改或重新序列化后沿用旧摘要；新时间由运行时产生，因此这里不伪造完整 package 或 descriptor。缺件、任何摘要/长度不符或整库超过 profile 限额都不能导入；SQLite 文件不充当 package。
+完整 package 包含全部历史、原时间、成功幂等记录和两个 Blob 的 bytes。另一个文件是独立的 descriptor。建目标库前，按[接口 §7](INTERFACE_PROFILE.md#7-完整字节包与导出)核对两项。
+
+1. `export` 响应的 `data` 只含 `descriptor`，其值与 `report-package-descriptor.json` 解析出的对象一致，传输版本为 `0.1.0`。
+2. 对 `report-package.json` 的完整原始字节（包括空白）计算字节数和 SHA-256，分别与 `package_byte_length` 和 `package_digest` 核对。重新序列化 JSON 会改变核验对象。即使响应和描述文件一致，也要独立核对包本身。
+
+保留这两份原始文件，不能用 SQLite 文件代替 package。缺件、任何摘要或长度不符、整库超过 profile 限额时均停止。该检查只核对传输完整性，来源需另行确认。确认后初始化目标库。
+
+```sh
+"$LEDGER_VENV/bin/artifact-ledger" init --db destination.sqlite
+```
 
 保存为 `import-report.json`：
 
@@ -264,7 +274,7 @@ PY
 
 两个文件都要与 §1 固定的样本字节比较。若原文件和副本同时被替换成相同的错误内容，只比较两者会漏检。实际业务应在采纳版本时独立保存预期内容或摘要，见[接入指南 §8](USAGE.md#外部大文件与清单的恢复边界)。
 
-原样重放 `import-report.json`、**同一份原 package 和 descriptor**，预期返回原 Receipt、原导入时间与 `replayed=true`，计数不再增加。不要重新导出目标库再当作原 import 请求重试，也不要把导入当作增量同步：同 Artifact 的历史子集、超集或不同分支都会冲突。
+首次导入和重放前后都核对 `import-report.json`、package 和 descriptor 三份原文件的字节保持不变。语义指纹不含传输封装，仅凭 `replayed=true` 无法证明文件原样保留。用这三份文件重放，预期返回原 Receipt、原导入时间与 `replayed=true`，计数不再增加。不要重新导出目标库再当作原 import 请求重试，也不要把导入当作增量同步。同 Artifact 的历史子集、超集或不同分支都会冲突。
 
 后续状态变化的验收反例（不在上面的固定计数主流程中）：若成功导入后，目标又合法登记同一 Artifact 的 v3，在原输入与相关持久内容仍完好的条件下，用原 key/原包重试应返回原 Receipt，不因目标历史已增长而拒绝这次重放。若换新 key 与新的 Receipt ID 导入旧包，则是一次新导入，目标多出的 v3 使完整历史不一致，应返回 IDENTITY_CONFLICT。两条分支都不得新增成功记录或覆盖已有历史；原成功重放先于新导入的历史冲突判断。
 

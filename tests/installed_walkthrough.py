@@ -32,6 +32,16 @@ def cli_response(raw):
     return result
 
 
+def check_ok(command, result):
+    if (set(result) != {"status", "commit_state", "data"} or result["status"] != "OK"
+            or result["commit_state"] != "not_applicable"):
+        raise AssertionError(f"Unexpected {command} success response")
+    if command == "init":
+        expected = {"profile": "bounded-local-v0.1", "storage_schema_version": 1}
+        if encoded(result["data"]) != encoded(expected):
+            raise AssertionError("Unexpected Ledger profile or storage schema")
+
+
 def check_summary(actual, *, imported=False):
     counts = dict(artifacts=1, versions=2, content_roots=2, blobs=2, manifests=0,
                   provenance_links=1, idempotency_records=4 if imported else 3,
@@ -133,6 +143,44 @@ def check_operation(saved, request, bundle=None):
         raise AssertionError("Operation identity or fingerprint differs from the submitted request")
 
 
+def transfer_report(cli, work, request):
+    package_path = work / "report-package.json"
+    descriptor_path = work / "report-package-descriptor.json"
+    request_path = work / "import-report.json"
+    files = ("--package", package_path.name, "--descriptor", descriptor_path.name)
+    exported = cli("export", "--db", "source.sqlite", *files)
+    package = package_path.read_bytes()
+    descriptor = descriptor_path.read_bytes()
+    # The descriptor covers the exact file, including any JSON whitespace.
+    expected = {"transport_version": "0.1.0", "package_byte_length": len(package),
+                "package_digest": {"algorithm": "sha256", "value": hashlib.sha256(package).hexdigest()}}
+    if encoded(exported["data"]) != encoded({"descriptor": expected}):
+        raise AssertionError("Export response differs from the package bytes")
+    if encoded(json.loads(descriptor.decode("utf-8"))) != encoded(expected):
+        raise AssertionError("Saved descriptor differs from the package bytes")
+    metadata = json.loads(package)["metadata"]
+    bundle = json.loads(base64.b64decode(metadata["data"], validate=True))
+
+    # The semantic fingerprint alone cannot prove the same files were replayed.
+    originals = {request_path: request, package_path: package, descriptor_path: descriptor}
+
+    def check_inputs():
+        for path, raw in originals.items():
+            if path.read_bytes() != raw:
+                raise AssertionError(f"Import input changed: {path.name}")
+
+    cli("init", "--db", "destination.sqlite")
+    args = ("write", "--db", "destination.sqlite", "--request", request_path.name, *files)
+    check_inputs()
+    receipt = cli(*args, bundle=bundle)
+    check_inputs()
+    replay = cli(*args, replayed=True, bundle=bundle)
+    check_inputs()
+    if replay != dict(receipt, replayed=True):
+        raise AssertionError("Import replay differs from the original receipt")
+    return receipt
+
+
 def main() -> None:
     # Some assertions execute CLI operations. Refuse optimization before fixture work.
     if not __debug__:
@@ -179,7 +227,7 @@ def main() -> None:
                 else:
                     operations[request_file] = recorded
             else:
-                assert output["status"] == "OK" and output["commit_state"] == "not_applicable"
+                check_ok(argv[0], output)
             calls.append({"argv": list(argv), "exit": result.returncode, "status": output["status"]})
             return output
 
@@ -213,19 +261,12 @@ def main() -> None:
         assert replay == dict(original, replayed=True)
         conflict = json.loads(inputs["create-report.json"])
         conflict["body"]["artifact"]["type_ref"]["type_version"] = "2"
-        (work / "conflict.json").write_text(json.dumps(conflict), encoding="utf-8")
-        rejected = cli("write", "--db", "source.sqlite", "--request", "conflict.json", expected=4)
+        (work / "create-report-conflict.json").write_text(json.dumps(conflict), encoding="utf-8")
+        rejected = cli("write", "--db", "source.sqlite", "--request", "create-report-conflict.json", expected=4)
         assert rejected["code"] == "IDEMPOTENCY_CONFLICT"
         query = cli("operation", "--db", "source.sqlite", "--request", "query-v2.json")["data"]
         assert query == operations["append-v2.json"]
-        cli("export", "--db", "source.sqlite", "--package", "package.json", "--descriptor", "descriptor.json")
-        package = json.loads((work / "package.json").read_bytes())
-        bundle = json.loads(base64.b64decode(package["metadata"]["data"], validate=True))
-        cli("init", "--db", "destination.sqlite")
-        import_args = ("write", "--db", "destination.sqlite", "--request", "import-report.json",
-                       "--package", "package.json", "--descriptor", "descriptor.json")
-        receipt = cli(*import_args, bundle=bundle)
-        assert cli(*import_args, replayed=True, bundle=bundle) == dict(receipt, replayed=True)
+        receipt = transfer_report(cli, work, inputs["import-report.json"])
         copied = cli("history", "--db", "destination.sqlite", "--artifact-id", artifact_id)["data"]
         assert copied == history, "Imported CLI history differs from the original report records"
         assert cli("operation", "--db", "destination.sqlite", "--request", "query-v2.json")["data"] == query

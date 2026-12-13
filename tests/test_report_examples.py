@@ -1,4 +1,5 @@
 """Run the report guide's standalone checks, including optimized Python."""
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -56,6 +57,17 @@ class ReportResponses(unittest.TestCase):
         for raw in (b'{"a":1,"a":2}\n', b'{"a":2}\r\n', b'{"a":2}', b'{"a":2}\n\n'):
             with self.subTest(raw=raw), self.assertRaises(AssertionError):
                 walkthrough.cli_response(raw)
+
+    def test_init_requires_the_advertised_profile_and_integer_schema(self):
+        data = dict(profile="bounded-local-v0.1", storage_schema_version=1)
+        result = dict(status="OK", commit_state="not_applicable", data=data)
+        walkthrough.check_ok("init", result)
+        for change in (dict(profile="other"), dict(storage_schema_version=True), dict(storage_schema_version=1.0)):
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, "profile or storage schema"):
+                walkthrough.check_ok("init", dict(result, data=dict(data, **change)))
+        for invalid in (dict(result, replayed=False), dict(status="OK", commit_state="not_applicable")):
+            with self.assertRaisesRegex(AssertionError, "success response"):
+                walkthrough.check_ok("export", invalid)
 
     def test_report_counts_require_integers(self):
         counts = dict(artifacts=1, versions=2, content_roots=2, blobs=2, manifests=0,
@@ -177,6 +189,46 @@ class ReportExamples(unittest.TestCase):
             walkthrough.read_report(cli, "destination.sqlite", version, first, "copied-v1.txt")
         cli.assert_called_once_with("get", "--db", "destination.sqlite", "--kind", "content_root",
                                     "--id", version["content_root_ref"])
+
+    def test_export_and_replay_use_the_original_files(self):
+        # Stub the transport only. The LF and spaces are part of the package digest.
+        raw = b'{"metadata": {"data": "e30="}}\n'
+        digest = dict(algorithm="sha256", value=hashlib.sha256(raw).hexdigest())
+        expected = dict(transport_version="0.1.0", package_byte_length=len(raw), package_digest=digest)
+        request = (self.work / "import-report.json").read_bytes()
+
+        def transfer(response, saved, *, change=None, on_replay=False):
+            (self.work / "report-package.json").write_bytes(raw)
+            (self.work / "report-package-descriptor.json").write_text(json.dumps(saved, indent=2), encoding="utf-8")
+            (self.work / "import-report.json").write_bytes(request)
+
+            def cli(command, *args, replayed=False, **kwargs):
+                if command == "export":
+                    return {"data": response}
+                if command == "write":
+                    if change and replayed == on_replay:
+                        path = self.work / change
+                        path.write_bytes(path.read_bytes() + b" ")
+                    return {"replayed": replayed}
+
+            return walkthrough.transfer_report(cli, self.work, request)
+
+        good = {"descriptor": expected}
+        self.assertEqual(transfer(good, expected), {"replayed": False})
+        wrong = dict(expected, package_digest=dict(digest, value="0" * 64))
+        for response in ({}, dict(good, extra=1), {"descriptor": wrong},
+                         {"descriptor": dict(expected, package_byte_length=float(len(raw)))}):
+            with self.subTest(response=response), self.assertRaisesRegex(AssertionError, "Export response"):
+                transfer(response, expected)
+        with self.assertRaisesRegex(AssertionError, "Saved descriptor"):
+            transfer(good, wrong)
+        with self.assertRaisesRegex(AssertionError, "Export response"):
+            transfer({"descriptor": wrong}, wrong)
+        for name in ("report-package.json", "report-package-descriptor.json", "import-report.json"):
+            for replay in (False, True):
+                with self.subTest(name=name, replay=replay):
+                    with self.assertRaisesRegex(AssertionError, "Import input changed"):
+                        transfer(good, expected, change=name, on_replay=replay)
 
     def test_blob_receipt_must_match_the_selected_append(self):
         body = json.loads((self.work / "append-v1.json").read_bytes())["body"]

@@ -170,7 +170,8 @@ from pathlib import Path
 for name, expected in [("read-v1.txt", b"Quarterly report v1\n"),
                        ("read-v2.txt", b"Quarterly report v2\n")]:
     actual = Path(name).read_bytes()
-    assert actual == expected, name
+    if actual != expected:
+        raise SystemExit(f"Unexpected report bytes in {name}")
     print(name, len(actual), sha256(actual).hexdigest())
 PY
 ```
@@ -246,11 +247,15 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 ```sh
 "$LEDGER_VENV/bin/python" - <<'PY'
 from pathlib import Path
-for original, copied in [("report-v1.txt", "copied-v1.txt"),
-                         ("report-v2.txt", "copied-v2.txt")]:
-    assert Path(original).read_bytes() == Path(copied).read_bytes(), copied
+for label in ("v1", "v2"):
+    expected = f"Quarterly report {label}\n".encode("ascii")
+    for name in (f"report-{label}.txt", f"copied-{label}.txt"):
+        if Path(name).read_bytes() != expected:
+            raise SystemExit(f"Unexpected report bytes in {name}")
 PY
 ```
+
+两个文件都要与 §1 固定的样本字节比较。若原文件和副本同时被替换成相同的错误内容，只比较两者会漏检。实际业务应在采纳版本时独立保存预期内容或摘要，见[接入指南 §8](USAGE.md#外部大文件与清单的恢复边界)。
 
 原样重放 `import-report.json`、**同一份原 package 和 descriptor**，预期返回原 Receipt、原导入时间与 `replayed=true`，计数不再增加。不要重新导出目标库再当作原 import 请求重试，也不要把导入当作增量同步：同 Artifact 的历史子集、超集或不同分支都会冲突。
 

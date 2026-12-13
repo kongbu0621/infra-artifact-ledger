@@ -101,34 +101,44 @@ import json
 from pathlib import Path
 from infra_artifact_ledger import initialize, open as open_ledger
 
-def check_commit(result, kind, ref):
-    actual = (result["status"], result["commit_state"],
-              result["operation_kind"], result["result_ref"])
-    if actual != ("COMMITTED", "committed", kind, ref):
+def check_first_write(ledger, request, result, kind, ref):
+    req = json.loads(request)
+    operation = ledger.get_operation(req["idempotency_scope_ref"], kind, req["idempotency_key"])
+    saved = operation["idempotency_record"]
+    expected = {"status": "COMMITTED", "commit_state": "committed",
+                "operation_kind": kind, "result_ref": ref,
+                "recorded_at": saved["recorded_at"], "replayed": False}
+    if saved["result_ref"] != ref or result != expected or result.get("replayed") is not False:
         raise RuntimeError(f"Unexpected write response for {ref}")
 
 create_request = Path("create-report.json").read_bytes()
 artifact_id = json.loads(create_request)["body"]["artifact"]["artifact_id"]
 inputs = []
+parents = []
 for label in ("v1", "v2"):
     request = Path(f"append-{label}.json").read_bytes()
     body = json.loads(request)["body"]
+    version = body["version"]
     (root,) = body["content_roots"]
     data = Path(f"report-{label}.txt").read_bytes()
-    inputs.append((request, body["version"], root, data))
+    if version["artifact_id"] != artifact_id or version["parent_version_refs"] != parents:
+        raise RuntimeError(f"Unexpected report or parent for {label}")
+    if data != f"Quarterly report {label}\n".encode("ascii"):
+        raise RuntimeError(f"Unexpected sample bytes for {label}")
+    inputs.append((request, version, root, data))
+    parents = [version["version_id"]]
 
 with initialize("python-source.sqlite") as ledger:
-    check_commit(ledger.execute(create_request), "create_artifact", artifact_id)
+    created = ledger.execute(create_request)
+    check_first_write(ledger, create_request, created, "create_artifact", artifact_id)
     for request, expected, root, data in inputs:
         result = ledger.execute(request, payloads={root["blob_ref"]: data})
-        check_commit(result, "append_version", expected["version_id"])
+        check_first_write(ledger, request, result, "append_version", expected["version_id"])
 
 with open_ledger("python-source.sqlite") as ledger:
     for _, expected, expected_root, data in inputs:
         version = ledger.get_record("version", expected["version_id"])
-        if version["artifact_id"] != artifact_id or any(
-            version[key] != value for key, value in expected.items()
-        ):
+        if any(version[key] != value for key, value in expected.items()):
             raise RuntimeError("Version does not match the original request")
         root = ledger.get_record("content_root", version["content_root_ref"])
         if root["kind"] != "blob" or root != expected_root:
@@ -136,9 +146,23 @@ with open_ledger("python-source.sqlite") as ledger:
         if ledger.read_blob(root["blob_ref"]) != data:
             raise RuntimeError("Report bytes differ")
     verification = ledger.verify()
+    counts = dict(artifacts=1, versions=2, content_roots=2, blobs=2, manifests=0,
+                  provenance_links=1, idempotency_records=3, import_receipts=0)
+    if (verification["counts"] != counts or verification["verified_blob_count"] != 2
+            or verification["verified_byte_length"] != 40):
+        raise RuntimeError("Incomplete two-version report")
+    v1, v2 = (expected["version_id"] for _, expected, _, _ in inputs)
+    links = ledger.get_history(artifact_id)["provenance_links"]
+    derived = {"namespace": "demo", "relation_id": "derived_from", "relation_version": "1"}
+    if (len(links) != 1 or links[0]["subject_version_ref"] != v2
+            or links[0]["relation_ref"] != derived
+            or links[0]["object"] != {"kind": "artifact_version", "ref": v1}):
+        raise RuntimeError("Expected v2 to be derived from v1")
 ```
 
-示例用原请求核对回执、版本和引用，再逐份比较原始字节。不要把读回放进 `assert`，Python 的 `-O` 和 `-OO` 会跳过整个表达式。单独运行本例时显式检查仍生效。第 3 节的 walkthrough 自身依赖断言，须按原命令运行。
+本例在新库中创建一份报告并追加两个版本。每次按原操作查询，核对回执中的结果引用、时间和布尔值 `replayed=false`。正常恢复时，原请求返回 `replayed=true` 仍可表示成功，按 §6 核对。两个版本、40 字节、父引用和 `derived_from` 来源关系是[这份合成报告](REUSE_EXAMPLE.md#5-精确读取与内容核对)的预期。只看总数会漏掉父引用缺失的情况。
+
+不要把读回放进 `assert`，Python 的 `-O` 和 `-OO` 会跳过整个表达式。单独运行本例时显式检查仍生效。第 3 节的 walkthrough 自身依赖断言，须按原命令运行。
 
 真实程序还须按 §5 保存这些输入和业务版本引用。示例抛出的 `RuntimeError` 表示调用方发现不符，不能据此判定写入未提交。领域失败由既有 `LedgerError` 携带 `code`、`commit_state` 和可选 `details` 抛出，异常后的核对流程见 §6。两次上下文之间已关闭再打开连接。跨进程重启证据另按 P5 执行。
 

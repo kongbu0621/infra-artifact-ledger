@@ -230,16 +230,22 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 
 **先验证选对了清单。** 在两份独立合成库中故意复用相同的 Artifact、Version、ContentRoot 和 Blob 标识，让第二版清单分别指向 `rev-2` 和 `rev-9`。分别导入空库后，两个库都能通过自检，两份清单等长但摘要不同。尝试把冲突包再导入首个恢复库得到 `IDENTITY_CONFLICT`，原内容保留。此例模拟选错库。调用方仍须按[身份约定](INTERFACE_PROFILE.md#1-版本身份与能力边界)分配不冲突的标识。若缺少可信的原始绑定，只能说明所读副本内部一致。
 
-**清单校验通过后，还要核对外部对象。** 合成示例使用 A1 导出、导入一份只包含业务清单的 Ledger，再由调用方提供六种外部对象读回结果。清单固定指向 `item-7` 的 `rev-2`，字节为 `sample-A`（UTF-8、无换行）。每次 Ledger 自检和清单读回都成功。外部判断由应用负责，以下条件可用于复查。
+**清单校验通过后，还要核对外部对象。** 合成示例使用 A1 导出、导入一份只包含业务清单的 Ledger，再由调用方提供外部对象读回结果。清单固定指向 `item-7` 的 `rev-2`，字节为 `sample-A`（UTF-8、无换行）。每次 Ledger 自检和清单读回都成功。外部判断由应用负责，以下条件可用于复查。
 
 | 外部读回 | 预期处置 |
 | --- | --- |
 | 未取得对象 | 记为缺失或不可读，不宣称恢复 |
+| 取得零字节，清单预期 8 字节 | 长度不符，拒绝。不能按缺失处理 |
+| 保管方不符，其余标识和字节均相同 | 来源不符，拒绝 |
 | 版本相同，内容变为 `sample-B` | 等长但摘要不符，拒绝 |
 | 字节相同，换成另一对象 | 身份不符，拒绝 |
 | 对象相同且字节相同，读到 `rev-1` | 版本不符，拒绝 |
 | 正确对象和版本，末尾多一个字节 | 长度不符，拒绝 |
 | 身份、版本、长度及摘要都符合 | 记录本次核验成功，后续实际使用仍需检查权限 |
+
+**核对实际使用的字节。** 2026-12-13 用临时库补验上表八种条件。另在核对 `sample-A` 后，将同一路径替换成等长的 `sample-B`。清单和库自检未变，按路径重新打开得到的内容却与已核对的摘要不符。应用应消费刚刚核验的同一份不可变数据。若需重新取回，应锁定对象版本并重新核对。对大文件可以先写入受控暂存区，核对完整长度与摘要后再交付。这项合成验证未连接外部存储。
+
+**零字节也有载荷。** 同轮用新空 Blob 验证 [A1 写入](#4-python-与跨语言调用约定)。漏传对应条目返回 `INVALID_INPUT`，传入一个非空字节返回 `INTEGRITY_FAILURE`，两次均未提交。随后在原请求中传入对应的 `b""`，写入、重放、导出、导入和空内容读回均成功。重放时 `replayed` 从 `false` 变成 `true`，`result_ref` 和 `recorded_at` 不变。按[接口约定](INTERFACE_PROFILE.md#3-资源限额)，声明长度须为整数。判断存在性时应单独检查是否取得内容，再核对字节数及摘要。
 
 **整库恢复和单文件限额应分别验证。** [快照容量用例](../tests/test_snapshot_resources.py#L318-L380)把 6 个 64 MiB 和 1 个单字节载荷分别写入多个版本。整库已验证载荷为 384 MiB + 1 byte。A1 整包导出返回 `RESOURCE_LIMIT`，同一库在 A2 的独立限额内可创建快照、恢复并逐项读回。此例为合成逻辑验证，文件系统分类由测试替身提供，未验证实际存储设备。单 Blob 仍受 64 MiB 限制。外部清单引用的文件仍由保管方单独恢复。
 
@@ -274,6 +280,9 @@ def check(data, declared, expected, original=None):
         raise RuntimeError((declared, len(data), expected, got))
     print(declared, len(data), got)
 
+check(b"", 0, ("OK", None))
+check(b"", False, ("INVALID_INPUT", "blob.byte_length"))
+check(b"", 0.0, ("INVALID_INPUT", "blob.byte_length"))
 check(bytes(limit - 1), limit - 1, ("OK", None))
 check(bytes(limit), limit, ("OK", None))
 check(bytes(limit + 1), limit + 1, ("RESOURCE_LIMIT", "blob.byte_length"))
@@ -282,7 +291,7 @@ check(b"B", 1, ("INTEGRITY_FAILURE", "payload.blob:sample"), original=b"A")
 check(b"A", 2, ("INTEGRITY_FAILURE", "payload.blob:sample"))
 ```
 
-2026-12-12 在源码 `9067cad10d232067804fb4e7c90b652eee8832a0` 上复核。上限前一字节和等于上限均通过。后两种超限都返回 `RESOURCE_LIMIT`，出错位置不同。等长内容替换、摘要正确但长度不符均返回 `INTEGRITY_FAILURE`。位置仅用于锁定该版本的内部检查路径。显式异常在 Python 优化模式下仍会报告不符。
+2026-12-13 在源码 `9067cad10d232067804fb4e7c90b652eee8832a0` 上复核。空内容和整数 0 通过。即使 `False` 和 `0.0` 在 Python 中与 0 等值，作为声明长度也均被拒绝。上限前一字节和等于上限均通过。后两种超限都返回 `RESOURCE_LIMIT`，出错位置不同。等长内容替换、摘要正确但长度不符均返回 `INTEGRITY_FAILURE`。位置仅用于锁定该版本的内部检查路径。显式异常在 Python 优化模式下仍会报告不符。
 
 示例只做内存校验。公共写入、读回、超限后状态不变、复用 Blob 时的闭包总量及导出边界另由 [实际容量测试](../tests/test_resources.py) 在临时合成库中覆盖。外部大文件的保管与恢复仍需应用另验。
 

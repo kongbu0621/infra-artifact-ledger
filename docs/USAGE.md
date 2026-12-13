@@ -94,37 +94,53 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" tests/test_response_boundaries.py
 
 Python 消费者从包根导入 `initialize`、`open` 和需要处理的 `LedgerError`；其余操作在返回的 handle 上调用，不读取 SQLite 表布局或导入内部模块。写请求为严格 UTF-8 JSON bytes；payloads 使用 BlobRef 到不可变 bytes 的映射；不适用的传输参数省略。库 handle 在使用后关闭，并由创建它的线程使用。具体参数和返回类型沿用接口 §4，本文不重新定义签名。
 
-**Python 接入示例。** 先按 [报告示例](REUSE_EXAMPLE.md) 准备 `create-report.json`、`append-v1.json`、`append-v2.json` 和两份 `report-v1.txt` / `report-v2.txt`。下面使用另一尚不存在的 `python-source.sqlite`，不与 CLI 示例的库混用。此代码块已由隔离安装 walkthrough 执行，版本和结果见验证记录。
+**Python 接入示例。** 先按 [报告示例](REUSE_EXAMPLE.md) 准备 `create-report.json`、`append-v1.json`、`append-v2.json` 和两份 `report-v1.txt` / `report-v2.txt`。下面使用另一尚不存在的 `python-source.sqlite`，不与 CLI 示例的库混用。本例的两次 append 各新增一个直接指向 Blob 的内容根。第 3 节的隔离安装 walkthrough 会执行这个代码块。
 
 ```python
+import json
 from pathlib import Path
 from infra_artifact_ledger import initialize, open as open_ledger
 
+def check_commit(result, kind, ref):
+    actual = (result["status"], result["commit_state"],
+              result["operation_kind"], result["result_ref"])
+    if actual != ("COMMITTED", "committed", kind, ref):
+        raise RuntimeError(f"Unexpected write response for {ref}")
+
 create_request = Path("create-report.json").read_bytes()
-inputs = [
-    (Path(f"append-{label}.json").read_bytes(),
-     {f"blob:quarterly-001-{label}": Path(f"report-{label}.txt").read_bytes()})
-    for label in ("v1", "v2")
-]
-version_refs = []
+artifact_id = json.loads(create_request)["body"]["artifact"]["artifact_id"]
+inputs = []
+for label in ("v1", "v2"):
+    request = Path(f"append-{label}.json").read_bytes()
+    body = json.loads(request)["body"]
+    (root,) = body["content_roots"]
+    data = Path(f"report-{label}.txt").read_bytes()
+    inputs.append((request, body["version"], root, data))
+
 with initialize("python-source.sqlite") as ledger:
-    created = ledger.execute(create_request)
-    assert created["status"] == "COMMITTED"
-    for request, payloads in inputs:
-        result = ledger.execute(request, payloads=payloads)
-        assert result["status"] == "COMMITTED"
-        version_refs.append(result["result_ref"])
+    check_commit(ledger.execute(create_request), "create_artifact", artifact_id)
+    for request, expected, root, data in inputs:
+        result = ledger.execute(request, payloads={root["blob_ref"]: data})
+        check_commit(result, "append_version", expected["version_id"])
 
 with open_ledger("python-source.sqlite") as ledger:
-    for version_ref, (_, payloads) in zip(version_refs, inputs):
-        version = ledger.get_record("version", version_ref)
+    for _, expected, expected_root, data in inputs:
+        version = ledger.get_record("version", expected["version_id"])
+        if version["artifact_id"] != artifact_id or any(
+            version[key] != value for key, value in expected.items()
+        ):
+            raise RuntimeError("Version does not match the original request")
         root = ledger.get_record("content_root", version["content_root_ref"])
-        assert root["kind"] == "blob"  # 本例固定为单 Blob 内容
-        assert ledger.read_blob(root["blob_ref"]) == payloads[root["blob_ref"]]
+        if root["kind"] != "blob" or root != expected_root:
+            raise RuntimeError("Unexpected content root or BlobRef")
+        if ledger.read_blob(root["blob_ref"]) != data:
+            raise RuntimeError("Report bytes differ")
     verification = ledger.verify()
 ```
 
-示例保留原请求 bytes 与原 payload，不根据文件名推导读回路径；真实程序还须按 §5 保存这些输入和业务版本引用。领域失败由既有 `LedgerError` 携带 `code`、`commit_state` 和可选 `details` 抛出；上例不捕获并伪装成功，异常后的核对流程见 §6。两次上下文之间已关闭再打开连接；跨进程重启证据另按 P5 执行。
+示例用原请求核对回执、版本和引用，再逐份比较原始字节。不要把读回放进 `assert`，Python 的 `-O` 和 `-OO` 会跳过整个表达式。单独运行本例时显式检查仍生效。第 3 节的 walkthrough 自身依赖断言，须按原命令运行。
+
+真实程序还须按 §5 保存这些输入和业务版本引用。示例抛出的 `RuntimeError` 表示调用方发现不符，不能据此判定写入未提交。领域失败由既有 `LedgerError` 携带 `code`、`commit_state` 和可选 `details` 抛出，异常后的核对流程见 §6。两次上下文之间已关闭再打开连接。跨进程重启证据另按 P5 执行。
 
 `with` 只管理连接，不把块内的三次 execute 合成一个事务。如果 v2 登记失败，已经成功的 create 和 v1 仍保留；先核对各次原请求，再决定后续业务动作。不要直接重跑整个初始化块：`python-source.sqlite` 已存在时 initialize 会拒绝，应按当前状态使用 open 和原请求恢复。append 复用全部既有内容而无需传入 bytes 时仍显式传 `payloads={}`；新空 Blob 则须传对应的 `b""`，二者含义不同。
 
@@ -153,6 +169,7 @@ CLI 接入应按以下顺序处理结果：
 |---|---|
 | 业务对象到 Artifact ID 的映射 | 调用者生成并保存稳定身份；文件名、摘要或数据路径不能替代该 ID |
 | 实际采用的 Version ID | 报告页面、知识条目或任务结果保存精确版本引用；哪个版本用于业务由消费者决定 |
+| 外部文件的业务清单所用引用（如适用） | 采纳版本时独立保存 §8 所列引用和清单摘要。可沿用可信的原请求和原始字节。若本次 append 仅引用既有记录，还要保留这些记录的原始依据 |
 | 原 scope、operation_kind、key 与原请求 | 同一次操作提交前保留，核对或重试继续使用；新业务操作另用新 key，不能拿新 key 猜测重建旧操作 |
 | append 的原始内容 bytes | 保持与原请求的摘要、长度和 BlobRef 对应；不能把后来覆盖的同名文件当成重试输入 |
 | import 的原 package、descriptor 与请求 | 导入核对/重试使用原输入；重新导出得到的新包不等于原包 |
@@ -213,8 +230,14 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 
 恢复时分两步核验，分别记录结果。
 
-1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L145-L150) 取指定 Version，核对 `artifact_id`，沿 `content_root_ref` 找到内容根。直接指向 Blob 时取该 `blob_ref`，指向 [Manifest](INTERFACE_PROFILE.md#22-七类记录) 时按准确 `entry_key` 找到目标 Blob。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L186-L189) 读取业务清单，和恢复前独立保留的预期清单摘要核对。只知道一个可读的 BlobRef，不能证明它属于指定版本。
+1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L145-L150) 逐项查下表中的记录，与恢复前独立保存的依据比对。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L186-L189) 读取业务清单，核对原始字节摘要后再解析。依据缺失或任一项不符时，先停止并核对来源，不能用待验副本补出预期值。
 2. 在原工作目录不可用的条件下，从独立备份恢复对应外部对象，先核对保管方、对象标识与不可变版本，再核对取回字节的长度和摘要。同路径替换成等长文件、对象丢失或读取被拒时，都不能报告外部文件恢复成功。清单可读与外部对象可取回应分别展示。
+
+| 查找步骤 | 与原始记录比对的内容 |
+| --- | --- |
+| 指定 Version | `version_id`、`artifact_id` 和 `content_root_ref` |
+| 该 ContentRoot | 内容根标识、`kind` 和对应的 `blob_ref` 或 `manifest_ref` |
+| 经 [Manifest](INTERFACE_PROFILE.md#22-七类记录) 取 Blob 时 | 核对原 Manifest 标识和有序条目摘要。按原 `entry_key` 逐字符精确匹配，再核对目标 `blob_ref` |
 
 **不同摘要有不同的核验对象。** 经 A2 快照恢复时，先用[创建时独立保存的摘要](A2_USAGE.md#2-准备目录数据库和摘要)核对归档及恢复库，再查业务清单。多个字段都可为 SHA-256，不能因格式相同而混用。
 
@@ -229,6 +252,8 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 在临时合成库中创建、校验并恢复快照，交叉检查 A2 的 `verify` 和 `check_restore`。每个入口传入相应摘要时通过，分别误用其余四种摘要时均返回 `INTEGRITY_FAILURE`。此例使用文件系统分类替身。若恢复返回 `PUBLICATION_UNKNOWN` 或丢失响应，按[失败处理](A2_USAGE.md#6-失败后怎么做)保留目标与原记录，在原路径核对。事后 `check_restore` 成功只能证明当次核对的状态，不能追认此前发布成功，也不表示外部文件已恢复。
 
 **先验证选对了清单。** 在两份独立合成库中故意复用相同的 Artifact、Version、ContentRoot 和 Blob 标识，让第二版清单分别指向 `rev-2` 和 `rev-9`。分别导入空库后，两个库都能通过自检，两份清单等长但摘要不同。尝试把冲突包再导入首个恢复库得到 `IDENTITY_CONFLICT`，原内容保留。此例模拟选错库。调用方仍须按[身份约定](INTERFACE_PROFILE.md#1-版本身份与能力边界)分配不冲突的标识。若缺少可信的原始绑定，只能说明所读副本内部一致。
+
+**相同字节也可能来自不同引用。** 再让两库的业务清单字节相同，分别只改变内容根标识或 BlobRef，两库自检和清单字节比较都会通过。还可让两个不同的 `entry_key` 引用同一 Blob，在另一个库中交换条目顺序并重算 Manifest 摘要。按键查到的 BlobRef 不变，原有序条目摘要却不再匹配。这些副本都不能作为原引用关系已恢复的证据。
 
 **清单校验通过后，还要核对外部对象。** 合成示例使用 A1 导出、导入一份只包含业务清单的 Ledger，再由调用方提供外部对象读回结果。清单固定指向 `item-7` 的 `rev-2`，字节为 `sample-A`（UTF-8、无换行）。每次 Ledger 自检和清单读回都成功。外部判断由应用负责，以下条件可用于复查。
 

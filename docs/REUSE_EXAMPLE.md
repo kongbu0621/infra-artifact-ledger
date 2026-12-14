@@ -218,11 +218,11 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 "$LEDGER_VENV/bin/artifact-ledger" export --db source.sqlite --package report-package.json --descriptor report-package-descriptor.json
 ```
 
-完整 package 包含全部历史、原时间、成功幂等记录和两个 Blob 的 bytes。另一个文件是独立的 descriptor。建目标库前，按[接口 §7](INTERFACE_PROFILE.md#7-完整字节包与导出)核对以下内容。
+完整 package 包含全部历史、原时间、成功幂等记录和两个 Blob 的 bytes。另一个文件是独立的 descriptor。先限制读取量，descriptor 最多 4 KiB，package 最多 384 MiB。解码 metadata 前，按 Base64 长度和末尾填充计算解码后的字节数，超过 8 MiB 就停止。建目标库前，按[接口 §7](INTERFACE_PROFILE.md#7-完整字节包与导出)核对以下内容。
 
 1. `export` 响应的 `data` 只含 `descriptor`，其值与 `report-package-descriptor.json` 解析出的对象一致，传输版本为 `0.1.0`。
 2. 对 `report-package.json` 的完整原始字节（包括空白）计算字节数和 SHA-256，分别与 `package_byte_length` 和 `package_digest` 核对。重新序列化 JSON 会改变核验对象。即使响应和描述文件一致，也要独立核对包本身。
-3. 按严格 UTF-8 JSON 读取 descriptor、package 和解码后的 metadata，拒绝重复字段。核对解码后的 metadata 原始字节长度和摘要，并按源库记录核对各集合。导出时记录集合按各自标识升序排列，幂等记录按作用域、操作种类和键排序。本例导出时尚无历史导入回执，仍须写出 `"import_receipts":[]`。
+3. 按严格 UTF-8 JSON 读取 descriptor、package 和解码后的 metadata，拒绝重复字段。核对 metadata 原始字节的长度和摘要，按[接口 §2.1](INTERFACE_PROFILE.md#21-portable-metadata-顶层)核对四个固定字段，再按源库记录核对各集合。导出时记录集合按各自标识升序排列，幂等记录按作用域、操作种类和键排序。本例导出时尚无历史导入回执，仍须写出 `"import_receipts":[]`。
 4. `payloads` 按 BlobRef 升序排列。核对两项各自的引用、Base64 编码、实际长度和摘要，并与 §1 的原始报告逐字节比较。
 
 首次导入可以接受集合次序不同或省略空回执集合的合法输入。只看导入成功会漏掉导出时的这些偏差。改变 metadata 的数组顺序或省略字段会改变导入指纹，重放仍须保留原输入。JSON 排版可以不同，各项长度与摘要按对应的实际字节核对。
@@ -260,7 +260,9 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 "$LEDGER_VENV/bin/artifact-ledger" verify --db destination.sqlite
 ```
 
-预期新写入返回 `COMMITTED`、`operation_kind=import_bundle`、`result_ref=receipt:quarterly-copy-001`、`replayed=false` 和本次导入时间。Receipt 的 `imported_artifact_refs` 为 `["artifact:quarterly-001"]`。目标中的原身份、版本、父关系、来源、字节、历史幂等结果和原时间应与源库一致；本次导入另新增 1 Receipt 和 1 成功幂等记录，因此目标总计 4 幂等记录、1 Receipt，其余计数及 40 bytes 保持一致，不能要求两个 Ledger 全部状态逐字相同。
+预期新写入返回 `COMMITTED`、`operation_kind=import_bundle`、`result_ref=receipt:quarterly-copy-001`、`replayed=false` 和本次导入时间。读回的 Receipt 恰含三个字段。`import_receipt_id` 与原请求和写入响应的 `result_ref` 一致，`recorded_at` 与本次导入时间一致，`imported_artifact_refs` 与源库的 `["artifact:quarterly-001"]` 一致。即使两次查询返回相同的回执，也要逐项核对。
+
+目标中的原身份、版本、父关系、来源、字节、历史幂等结果和原时间应与源库一致。本次导入另新增 1 Receipt 和 1 成功幂等记录，因此目标总计 4 幂等记录、1 Receipt，其余计数及 40 bytes 保持一致。
 
 ```sh
 "$LEDGER_VENV/bin/python" - <<'PY'

@@ -122,8 +122,7 @@ class ExternalPayloadExample(unittest.TestCase):
         original = json.loads(request)
         operation = walkthrough.operation(target, original)
         walkthrough.check_write_receipt(result, original, False, operation["idempotency_record"])
-        self.assertEqual(operation["result"]["import_receipt_id"], result["result_ref"])
-        self.assertEqual(operation["result"]["imported_artifact_refs"], [h.ARTIFACT])
+        walkthrough.check_import_receipt(operation["result"], result, [h.ARTIFACT])
         return operation
 
     def read_back(self, target):

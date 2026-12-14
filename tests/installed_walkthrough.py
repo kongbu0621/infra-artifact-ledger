@@ -10,12 +10,22 @@ import base64
 import hashlib
 import importlib.metadata
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
+
+
+# Public A1 compatibility markers from INTERFACE_PROFILE §2.1, independent of the exporter.
+A1_HEADER = {
+    "contract_version": "0.1.0", "contract_status": "candidate",
+    "schema_id": "urn:code-driver-theory:artifact-ledger:v0.1:candidate",
+    "theory_baseline": {"repository": "kongbu0621/code-driver-theory",
+                        "commit": "9e2bc8217f05d5b604e24fa56dad2525f35983f1"},
+}
 
 
 def encoded(value):
@@ -131,6 +141,14 @@ def check_write_receipt(result, request, replayed, saved):
         raise AssertionError(f"Unexpected write response for {ref}")
 
 
+def check_import_receipt(receipt, result, artifact_refs):
+    """Use the checked write response and source IDs, even if both destination reads agree."""
+    expected = dict(import_receipt_id=result["result_ref"], recorded_at=result["recorded_at"],
+                    imported_artifact_refs=sorted(artifact_refs))
+    if receipt != expected:
+        raise AssertionError("Import receipt differs from the write response or source artifacts")
+
+
 def check_operation(saved, request, bundle=None):
     identity = {key: request[key] for key in ("idempotency_scope_ref", "operation_kind", "idempotency_key")}
     semantic = {key: request[key] for key in ("contract_version", "idempotency_scope_ref", "operation_kind", "body")}
@@ -179,19 +197,37 @@ def report_bundle(package, records, payloads):
                     digest=dict(algorithm="sha256", value=hashlib.sha256(raw).hexdigest()))
 
     transport = export_json(package)
-    metadata = base64.b64decode(transport["metadata"]["data"], validate=True)
-    if len(metadata) > 8 * 1024**2:
+    data = transport["metadata"]["data"]
+    if not isinstance(data, str) or len(data) % 4:
+        raise AssertionError("Invalid Base64 metadata")
+    padding = 2 if data.endswith("==") else int(data.endswith("="))
+    if len(data) // 4 * 3 - padding > 8 * 1024**2:
         raise AssertionError("Report metadata exceeds 8 MiB")
+    metadata = base64.b64decode(data, validate=True)
     # The digest covers the actual metadata bytes, not a serialization of the parsed records.
     expected = dict(transport_version="0.1.0", profile="bounded-local-v0.1", metadata=content(metadata),
                     payloads=[dict(blob_ref=ref, **content(payloads[ref])) for ref in sorted(payloads)])
     if encoded(transport) != encoded(expected):
         raise AssertionError("Report transport differs from the metadata bytes or original payloads")
     bundle = export_json(metadata)
+    if not isinstance(bundle, dict) or {k: v for k, v in bundle.items() if k not in records} != A1_HEADER:
+        raise AssertionError("Unexpected report metadata header")
     for collection, rows in records.items():
         if encoded(bundle.get(collection)) != encoded(rows):
             raise AssertionError(f"Unexpected report export collection: {collection}")
     return bundle
+
+
+def read_export(path, limit, error):
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > limit:
+            raise AssertionError(error)
+        # Bound the read even if the file grows after fstat.
+        raw = stream.read(size + 1)
+        if len(raw) != size:
+            raise AssertionError(f"Export size changed while reading {path.name}")
+        return raw
 
 
 def transfer_report(cli, work, request, records, payloads):
@@ -200,12 +236,8 @@ def transfer_report(cli, work, request, records, payloads):
     request_path = work / "import-report.json"
     files = ("--package", package_path.name, "--descriptor", descriptor_path.name)
     exported = cli("export", "--db", "source.sqlite", *files)
-    package = package_path.read_bytes()
-    descriptor = descriptor_path.read_bytes()
-    if len(package) > 384 * 1024**2:
-        raise AssertionError("Report package exceeds 384 MiB")
-    if len(descriptor) > 4096:
-        raise AssertionError("Saved descriptor exceeds 4 KiB")
+    descriptor = read_export(descriptor_path, 4096, "Saved descriptor exceeds 4 KiB")
+    package = read_export(package_path, 384 * 1024**2, "Report package exceeds 384 MiB")
     # The descriptor covers the exact file, including any JSON whitespace.
     expected = {"transport_version": "0.1.0", "package_byte_length": len(package),
                 "package_digest": {"algorithm": "sha256", "value": hashlib.sha256(package).hexdigest()}}
@@ -220,8 +252,15 @@ def transfer_report(cli, work, request, records, payloads):
 
     def check_inputs():
         for path, raw in originals.items():
-            if path.read_bytes() != raw:
-                raise AssertionError(f"Import input changed: {path.name}")
+            with path.open("rb") as stream:
+                view = memoryview(raw)
+                chunk = 1024**2
+                for offset in range(0, len(view), chunk):
+                    expected_part = view[offset:offset + chunk]
+                    if stream.read(len(expected_part)) != expected_part:
+                        raise AssertionError(f"Import input changed: {path.name}")
+                if stream.read(1):
+                    raise AssertionError(f"Import input changed: {path.name}")
 
     check_inputs()
     cli("init", "--db", "destination.sqlite")
@@ -277,6 +316,9 @@ def main() -> None:
                 saved = recorded["idempotency_record"]
                 check_write_receipt(output, request, replayed, saved)
                 check_operation(saved, request, bundle)
+                if request["operation_kind"] == "import_bundle":
+                    refs = [a["artifact_id"] for a in bundle["artifacts"]]
+                    check_import_receipt(recorded["result"], output, refs)
                 if replayed:
                     assert recorded == operations[request_file]
                 else:
@@ -332,8 +374,7 @@ def main() -> None:
             for name, recorded in operations.items():
                 assert operation(ledger, json.loads(inputs[name])) == recorded
         imported = cli("get", "--db", "destination.sqlite", "--kind", "import_receipt", "--id", receipt["result_ref"])["data"]
-        assert imported == operations["import-report.json"]["result"]
-        assert imported["imported_artifact_refs"] == [artifact_id]
+        check_import_receipt(imported, receipt, [artifact_id])
         versions = {v["version_id"]: v for v in copied["versions"]}
         for number, body in bodies.items():
             output = f"copied-v{number}.txt"

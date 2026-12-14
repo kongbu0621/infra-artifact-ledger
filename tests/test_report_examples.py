@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 
 if __package__:
     from . import acceptance_helpers as h
@@ -22,6 +22,30 @@ REPORT = ROOT / "docs/REUSE_EXAMPLE.md"
 
 
 class ReportInputs(unittest.TestCase):
+    def test_export_limit_precedes_read_and_bounds_file_growth(self):
+        path = MagicMock(spec=Path)
+        stream = path.open.return_value.__enter__.return_value
+        with patch.object(walkthrough.os, "fstat", return_value=Mock(st_size=4)):
+            with self.assertRaisesRegex(AssertionError, "too large"):
+                walkthrough.read_export(path, 3, "too large")
+            stream.read.assert_not_called()
+            stream.read.return_value = b"data"
+            self.assertEqual(walkthrough.read_export(path, 4, "too large"), b"data")
+            for changed in (b"dat", b"data!"):
+                stream.read.return_value = changed
+                with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, "size changed"):
+                    walkthrough.read_export(path, 8, "too large")
+                stream.read.assert_called_with(5)
+
+    def test_oversized_metadata_is_rejected_before_decoding(self):
+        # 8 MiB and 8 MiB + 1 need the same number of Base64 groups, with different padding.
+        data = "A" * (4 * (8 * 1024**2 // 3 + 1))
+        package = h.encode({"metadata": {"data": data, "byte_length": 0}})
+        with patch.object(base64, "b64decode") as decode:
+            with self.assertRaisesRegex(AssertionError, "metadata exceeds"):
+                walkthrough.report_bundle(package, {}, {})
+            decode.assert_not_called()
+
     def test_json_reaches_the_consumer_without_reserialization(self):
         text = REPORT.read_text(encoding="utf-8")
         first = re.search(r"```json\n(.*?)\n```", text, re.S)[1]
@@ -49,6 +73,19 @@ class ReportInputs(unittest.TestCase):
 
 
 class ReportResponses(unittest.TestCase):
+    def test_import_receipt_must_match_write_and_source(self):
+        write = dict(result_ref="receipt:copy", recorded_at="2026-09-20T00:00:00Z")
+        refs = ["artifact:report"]
+        receipt = dict(import_receipt_id=write["result_ref"], recorded_at=write["recorded_at"],
+                       imported_artifact_refs=refs)
+        walkthrough.check_import_receipt(receipt, write, refs)
+        for changed in (dict(receipt, import_receipt_id="receipt:other"),
+                        dict(receipt, recorded_at="2026-09-20T00:00:01Z"),
+                        dict(receipt, imported_artifact_refs=[]), dict(receipt, extra=True),
+                        *({k: v for k, v in receipt.items() if k != missing} for missing in receipt)):
+            with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, "Import receipt"):
+                walkthrough.check_import_receipt(changed, write, refs)
+
     def test_unicode_line_separators_are_legal_inside_json_strings(self):
         for separator in ("\u0085", "\u2028", "\u2029"):
             with self.subTest(separator=separator):
@@ -195,7 +232,7 @@ class ReportExamples(unittest.TestCase):
     def test_export_and_replay_use_the_original_files(self):
         # Stub the transport only. The LF and spaces are part of the package digest.
         records = dict(import_receipts=[])
-        raw = h.repackage(records, {})["package_utf8"] + b" \n"
+        raw = h.repackage(dict(walkthrough.A1_HEADER, **records), {})["package_utf8"] + b" \n"
         expected = dict(transport_version="0.1.0", package_byte_length=len(raw), package_digest=h.digest(raw))
         request = (self.work / "import-report.json").read_bytes()
 
@@ -273,6 +310,14 @@ class ReportExamples(unittest.TestCase):
                 rejected(h.repackage(changed, payloads)["package_utf8"], field)
         omitted = {k: v for k, v in metadata.items() if k != "import_receipts"}
         rejected(h.repackage(omitted, payloads)["package_utf8"], "import_receipts")
+        for field in ("contract_version", "contract_status", "schema_id", "theory_baseline"):
+            with self.subTest(field=field):
+                changed = dict(metadata)
+                del changed[field]
+                rejected(h.repackage(changed, payloads)["package_utf8"], "metadata header")
+        other = dict(metadata["theory_baseline"], commit="0" * 40)
+        for changed in (dict(metadata, theory_baseline=other), dict(metadata, extra=True)):
+            rejected(h.repackage(changed, payloads)["package_utf8"], "metadata header")
         rejected(h.repackage(metadata, dict(reversed(payloads.items())))["package_utf8"], "transport")
         rejected(h.repackage(metadata, dict.fromkeys(payloads, b"Quarterly report v9\n"))["package_utf8"], "transport")
         bad_digest = dict(transport["metadata"], digest=h.digest(b""))

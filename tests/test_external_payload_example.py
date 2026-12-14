@@ -1,7 +1,9 @@
 """USAGE §8. Only the application knows the meaning of the sample Blob."""
 import json
 from pathlib import Path
+import re
 import tempfile
+from typing import NamedTuple
 import unittest
 from unittest.mock import patch
 
@@ -9,8 +11,10 @@ from infra_artifact_ledger import LedgerError, initialize
 
 if __package__:
     from . import acceptance_helpers as h
+    from . import installed_walkthrough as walkthrough
 else:
     import acceptance_helpers as h
+    import installed_walkthrough as walkthrough
 
 
 CONTENT = b"sample-A"
@@ -22,8 +26,16 @@ def sample(version):
                          byte_length=len(CONTENT), digest=h.digest(CONTENT)))
 
 
-def read_sample(raw, original_digest):
+class ExpectedObject(NamedTuple):
+    identity: tuple[str, str, str]
+    byte_length: int
+    sha256: str
+
+
+def read_sample(raw, original_digest) -> ExpectedObject:
     """The digest is retained by the consumer before the transfer."""
+    if type(raw) is not bytes:
+        raise ValueError("expected immutable sample bytes")
     if h.digest(raw) != original_digest:
         raise ValueError("unexpected sample digest")
 
@@ -34,24 +46,34 @@ def read_sample(raw, original_digest):
         return fields
 
     record = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
-    if any(not isinstance(record[key], str) or not record[key] for key in ("store", "object_id", "version")):
+    # This fixed shape belongs to this example only. Ledger stores opaque bytes.
+    fields = {"store", "object_id", "version", "byte_length", "digest"}
+    if not isinstance(record, dict) or record.keys() != fields:
+        raise ValueError("unexpected sample fields")
+    identity = (record["store"], record["object_id"], record["version"])
+    if any(not isinstance(s, str) or not s or re.search(r"[\ud800-\udfff]", s) for s in identity):
         raise ValueError("invalid object identity")
     if type(record["byte_length"]) is not int or record["byte_length"] < 0:
         raise ValueError("invalid byte length")
-    return record
+    digest = record["digest"]
+    if (not isinstance(digest, dict) or digest.keys() != {"algorithm", "value"}
+            or digest["algorithm"] != "sha256" or not isinstance(digest["value"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest["value"])):
+        raise ValueError("invalid object digest")
+    return ExpectedObject(identity, record["byte_length"], digest["value"])
 
 
-def checked_content(record, identity, data):
+def checked_content(record: ExpectedObject, identity, data):
     """Compare an independently observed object and return the very bytes checked."""
     if data is None:
         raise ValueError("unavailable")
     if type(data) is not bytes:
         raise ValueError("expected immutable bytes")
-    if identity != (record["store"], record["object_id"], record["version"]):
+    if identity != record.identity:
         raise ValueError("identity mismatch")
-    if len(data) != record["byte_length"]:
+    if len(data) != record.byte_length:
         raise ValueError("length mismatch")
-    if h.digest(data) != record["digest"]:
+    if h.digest(data)["value"] != record.sha256:
         raise ValueError("digest mismatch")
     return data
 
@@ -74,12 +96,23 @@ class ExternalPayloadExample(unittest.TestCase):
             source.execute(h.encode(second), payloads=payloads)
             return h.import_kwargs(source.export_bundle())
 
+    def import_once(self, target, request, transport):
+        result = target.execute(request, **transport)
+        original = json.loads(request)
+        operation = walkthrough.operation(target, original)
+        walkthrough.check_write_receipt(result, original, False, operation["idempotency_record"])
+        self.assertEqual(operation["result"]["import_receipt_id"], result["result_ref"])
+        self.assertEqual(operation["result"]["imported_artifact_refs"], [h.ARTIFACT])
+        return operation
+
     def read_back(self, target):
         version = target.get_record("version", "version:quarterly-v2")
+        self.assertEqual(version["version_id"], "version:quarterly-v2")
         self.assertEqual(version["artifact_id"], h.ARTIFACT)
         self.assertEqual(version["content_root_ref"], "root:quarterly-v2")
         root = target.get_record("content_root", version["content_root_ref"])
-        self.assertEqual((root["kind"], root["blob_ref"]), ("blob", "blob:quarterly-v2"))
+        self.assertEqual(root, dict(content_root_ref="root:quarterly-v2", kind="blob",
+                                    blob_ref="blob:quarterly-v2"))
         return target.read_blob(root["blob_ref"])
 
     def test_import_identity_and_content_conflicts_are_distinct(self):
@@ -89,16 +122,14 @@ class ExternalPayloadExample(unittest.TestCase):
         original_request = h.import_request("a")
         first, separate = h.encode(original_request), h.encode(h.import_request("b"))
         with initialize(self.root / "target") as target, initialize(self.root / "other") as second:
-            receipt = target.execute(first, **a)
-            second.execute(separate, **b)
+            saved = self.import_once(target, first, a)
+            self.import_once(second, separate, b)
             before = target.verify()
             self.assertEqual(second.verify(), before)
             self.assertEqual(target.get_history(h.ARTIFACT), second.get_history(h.ARTIFACT))
             self.assertEqual(self.read_back(second), other)
             with self.assertRaisesRegex(ValueError, "unexpected sample digest"):
                 read_sample(self.read_back(second), h.digest(original))
-            saved = target.get_operation(original_request["idempotency_scope_ref"], "import_bundle",
-                                         original_request["idempotency_key"])
             fingerprint = saved["idempotency_record"]["request_fingerprint"]
             stale = h.encode(dict(original_request, request_fingerprint=fingerprint))
             for request, transport, code in (
@@ -112,18 +143,51 @@ class ExternalPayloadExample(unittest.TestCase):
                     self.assertEqual((error.exception.code, error.exception.commit_state), (code, "not_committed"))
                     self.assertEqual(target.verify(), before)
                     self.assertEqual(self.read_back(target), original)
-            self.assertEqual(target.execute(first, **a), dict(receipt, replayed=True))
+            replay = target.execute(first, **a)
+            walkthrough.check_write_receipt(replay, original_request, True, saved["idempotency_record"])
+            self.assertEqual(walkthrough.operation(target, original_request), saved)
             self.assertEqual(target.verify(), before)
 
     def test_matching_blob_digest_does_not_resolve_ambiguous_json(self):
         raw = sample("rev-2").replace(b'"version":', b'"version":"rev-9","version":')
         with initialize(self.root / "target") as target:
-            target.execute(h.encode(h.import_request()), **self.export("source", raw))
+            self.import_once(target, h.encode(h.import_request()), self.export("source", raw))
             target.verify()
             restored = self.read_back(target)
             self.assertEqual(restored, raw)
             with self.assertRaisesRegex(ValueError, "duplicate field"):
                 read_sample(restored, h.digest(raw))
+
+    def test_check_sample_fields_before_using_the_object_reference(self):
+        raw = sample("rev-2")
+        valid = json.loads(raw)
+        digest = valid["digest"]
+        # A different serialization is valid only against its own retained digest.
+        formatted = json.dumps(valid, sort_keys=True, indent=2).encode()
+        self.assertEqual(read_sample(formatted, h.digest(formatted)), read_sample(raw, h.digest(raw)))
+        with self.assertRaisesRegex(ValueError, "unexpected sample digest"):
+            read_sample(formatted, h.digest(raw))
+        with self.assertRaisesRegex(ValueError, "immutable"):
+            read_sample(bytearray(raw), h.digest(raw))
+
+        def reject(value, reason):
+            encoded = json.dumps(value).encode()
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, reason):
+                read_sample(encoded, h.digest(encoded))
+
+        for missing in valid:
+            reject({k: v for k, v in valid.items() if k != missing}, "sample fields")
+        for value in (None, [], dict(valid, object_version="rev-9"), dict(valid, extra=float("nan"))):
+            reject(value, "sample fields")
+        for value in (None, "", 1, "\ud800"):
+            reject(dict(valid, version=value), "object identity")
+        for value in (None, [], {}, dict(digest, extra=True), dict(digest, algorithm="other"),
+                      dict(digest, value=0), dict(digest, value="f" * 63),
+                      dict(digest, value="g" * 64), dict(digest, value="F" * 64)):
+            reject(dict(valid, digest=value), "object digest")
+        duplicate = raw.replace(b'"value":', b'"value":"other","value":')
+        with self.assertRaisesRegex(ValueError, "duplicate field"):
+            read_sample(duplicate, h.digest(duplicate))
 
     def test_zero_length_is_valid_and_does_not_mean_missing(self):
         empty = dict(json.loads(sample("rev-2")), byte_length=0, digest=h.digest(b""))
@@ -140,7 +204,7 @@ class ExternalPayloadExample(unittest.TestCase):
     def test_object_identity_and_bytes_after_import(self):
         raw = sample("rev-2")
         with initialize(self.root / "target") as target:
-            target.execute(h.encode(h.import_request()), **self.export("source", raw))
+            self.import_once(target, h.encode(h.import_request()), self.export("source", raw))
             target.verify()
             record = read_sample(self.read_back(target), h.digest(raw))
         for identity, data, reason in (

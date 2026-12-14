@@ -78,6 +78,19 @@ def checked_content(record: ExpectedObject, identity, data):
     return data
 
 
+def read_selected_blob(target, manifest, key, retained):
+    """Compare the validated Manifest and requested key with the original selection."""
+    matches = [entry for entry in manifest["entries"] if entry["entry_key"] == key]
+    if len(matches) != 1:
+        return {"entry_key"}, None
+    entry, = matches
+    found = dict(manifest_ref=manifest["manifest_ref"], digest=manifest["digest"], **entry)
+    differences = {field for field, value in found.items() if retained.get(field) != value}
+    if differences:
+        return differences, None
+    return set(), target.read_blob(entry["blob_ref"])
+
+
 class ExternalPayloadExample(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -170,7 +183,7 @@ class ExternalPayloadExample(unittest.TestCase):
                    (("A", ref), ("a", ref), ("é", other), (key, ref))]
         original = "manifest:original"
         retained = dict(manifest_ref=original, digest=h.digest(walkthrough.encoded({"entries": entries})),
-                        blob_ref=ref)
+                        entry_key=key, blob_ref=ref)
         root_id = body["version"]["content_root_ref"]
         second, _ = h.append("v2", b"", ["version:quarterly-v1"])
         second["body"].update(content_roots=[], blobs=[])
@@ -208,12 +221,35 @@ class ExternalPayloadExample(unittest.TestCase):
                 self.assertEqual(restored, root)
                 actual = target.get_record("manifest", restored["manifest_ref"])
                 self.assertEqual(actual, manifest)
-                selected, = [e["blob_ref"] for e in actual["entries"] if e["entry_key"] == key]
-                found = dict(manifest_ref=actual["manifest_ref"], digest=actual["digest"], blob_ref=selected)
-                self.assertEqual({k for k in retained if retained[k] != found[k]}, differences)
-                # Also read the negative controls to show why bytes alone are insufficient.
-                self.assertEqual(target.read_blob(selected), raw)
+                self.check_selection(target, actual, key, retained, differences, raw)
+                if name == "original":
+                    # The other valid selection has identical bytes but requires a different call.
+                    alternate = dict(retained, entry_key="é", blob_ref=other)
+                    self.check_selection(target, actual, "é", alternate, set(), raw)
+                    uppercase = dict(retained, entry_key="A")
+                    self.check_selection(target, actual, "a", uppercase, {"entry_key"}, raw)
+                    self.check_selection(target, actual, "missing", retained, {"entry_key"}, raw)
+                    for missing in retained:
+                        with self.subTest(missing=missing):
+                            partial = {k: v for k, v in retained.items() if k != missing}
+                            self.check_selection(target, actual, key, partial, {missing}, raw)
+                else:
+                    # Separate control, outside the consumer path: the bytes still match.
+                    control, = [e["blob_ref"] for e in ordered if e["entry_key"] == key]
+                    self.assertEqual(target.read_blob(control), raw)
                 self.assertEqual(target.verify(), summary)
+
+    def check_selection(self, target, manifest, key, retained, differences, raw):
+        with patch.object(target, "read_blob", wraps=target.read_blob) as read:
+            changed, data = read_selected_blob(target, manifest, key, retained)
+        self.assertEqual(changed, differences)
+        if differences:
+            read.assert_not_called()
+            self.assertIsNone(data)
+        else:
+            read.assert_called_once_with(retained["blob_ref"])
+            self.assertIs(type(data), bytes)
+            self.assertEqual(data, raw)
 
     def test_matching_blob_digest_does_not_resolve_ambiguous_json(self):
         raw = sample("rev-2").replace(b'"version":', b'"version":"rev-9","version":')

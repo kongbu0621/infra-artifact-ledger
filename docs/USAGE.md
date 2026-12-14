@@ -74,7 +74,17 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" tests/test_response_boundaries.py
 "$LEDGER_VENV/bin/python" -I "$LEDGER_SRC/tests/installed_walkthrough.py" --repo "$LEDGER_SRC"
 ```
 
-最后一条命令读取报告示例的合成输入，实际调用已安装 CLI，并执行本文的 Python 代码块；程序断言库来自消费者 venv，没有从 checkout 的 `src` 导入。该次 walkthrough 包含 25 次 CLI 调用；它读取文档作为测试输入，不使生产运行依赖源码仓库。每次复现自行保存输出与退出码，准确执行版本以验证记录为准。
+最后一条命令运行指定 checkout 的[安装验收脚本](../tests/installed_walkthrough.py)。脚本检查库来自消费者 venv，调用已安装的 CLI，并执行下方第 4 节库示例。第 8 节的单 Blob 示例须从源码根目录单独运行。文档仅用于测试，生产运行无需源码仓库。
+
+历史验收记录中的 25 次 CLI 调用对应当时的脚本。当前脚本直接保存教程中七份 JSON 代码块的内容，保留重复字段等输入错误供接口识别。它在[导入后](REUSE_EXAMPLE.md#7-完整导出再导入新的-ledger)增加两次目标库内容根查询，共 27 次 CLI 调用。复现时分别记录脚本提交、安装版本、输出和退出码。
+
+脚本还用已安装的 Python 库查询每次成功写入的幂等记录，按原请求重算指纹，核对操作身份、结果引用和时间。导入后再逐一核对目标库内的三个历史操作和本次导入记录。这些库查询单独执行，不计入 CLI 次数。
+
+导入指纹使用原包中解码后的完整 metadata。传输核对另用整个 package 文件的原始字节计算长度和 SHA-256，与导出响应和独立 descriptor 分别核对。脚本在读取文件和解码 metadata 前分别检查容量。创建目标库前，先核对四个固定兼容标记，再按源库历史、原写入请求和成功记录核对八个记录集合及顺序，按两份原始报告核对 payload。
+
+建库前、导入和重放前后都分块比对原请求、package 和 descriptor 的全部字节。首次导入与重放时，脚本还按原请求、写入响应和源库 Artifact ID 核对读回的完整 Receipt。只比较目标库的两次查询，可能漏掉两次都读错同一个回执的情况。
+
+源库和目标库的历史若同时漏掉同一条来源关系，两份结果仍会相等。脚本按原请求逐条读取 Artifact、Version 和 ProvenanceLink，核对各自的字段，保留各条记录自己的登记时间，再按[接口约定](INTERFACE_PROFILE.md#4-拟议-python-与-cli-表面)的 ID 顺序检查库和 CLI 的完整历史。
 
 | 次序 | 消费者动作 | 使用既有操作及确认点 |
 |---|---|---|
@@ -94,37 +104,94 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" tests/test_response_boundaries.py
 
 Python 消费者从包根导入 `initialize`、`open` 和需要处理的 `LedgerError`；其余操作在返回的 handle 上调用，不读取 SQLite 表布局或导入内部模块。写请求为严格 UTF-8 JSON bytes；payloads 使用 BlobRef 到不可变 bytes 的映射；不适用的传输参数省略。库 handle 在使用后关闭，并由创建它的线程使用。具体参数和返回类型沿用接口 §4，本文不重新定义签名。
 
-**Python 接入示例。** 先按 [报告示例](REUSE_EXAMPLE.md) 准备 `create-report.json`、`append-v1.json`、`append-v2.json` 和两份 `report-v1.txt` / `report-v2.txt`。下面使用另一尚不存在的 `python-source.sqlite`，不与 CLI 示例的库混用。此代码块已由隔离安装 walkthrough 执行，版本和结果见验证记录。
+**Python 接入示例。** 先按 [报告示例](REUSE_EXAMPLE.md) 准备 `create-report.json`、`append-v1.json`、`append-v2.json` 和两份 `report-v1.txt` / `report-v2.txt`。下面使用另一尚不存在的 `python-source.sqlite`，不与 CLI 示例的库混用。本例的两次 append 各新增一个直接指向 Blob 的内容根。第 3 节的隔离安装 walkthrough 会执行这个代码块。
 
 ```python
+import json
 from pathlib import Path
 from infra_artifact_ledger import initialize, open as open_ledger
 
+def matches_record(stored, original):
+    timestamp = stored.get("recorded_at")
+    return (isinstance(timestamp, str) and bool(timestamp)
+            and stored == dict(original, recorded_at=timestamp))
+
+def check_first_write(ledger, request, result, kind, ref):
+    req = json.loads(request)
+    operation = ledger.get_operation(req["idempotency_scope_ref"], kind, req["idempotency_key"])
+    saved = operation["idempotency_record"]
+    expected = {"status": "COMMITTED", "commit_state": "committed",
+                "operation_kind": kind, "result_ref": ref,
+                "recorded_at": saved["recorded_at"], "replayed": False}
+    if saved["result_ref"] != ref or result != expected or result.get("replayed") is not False:
+        raise RuntimeError(f"Unexpected write response for {ref}")
+    original = req["body"]["artifact" if kind == "create_artifact" else "version"]
+    if not matches_record(operation["result"], original):
+        raise RuntimeError(f"Stored result differs from request for {ref}")
+
 create_request = Path("create-report.json").read_bytes()
-inputs = [
-    (Path(f"append-{label}.json").read_bytes(),
-     {f"blob:quarterly-001-{label}": Path(f"report-{label}.txt").read_bytes()})
-    for label in ("v1", "v2")
-]
-version_refs = []
+artifact_id = json.loads(create_request)["body"]["artifact"]["artifact_id"]
+inputs = []
+parents = []
+for label in ("v1", "v2"):
+    request = Path(f"append-{label}.json").read_bytes()
+    body = json.loads(request)["body"]
+    version = body["version"]
+    (root,) = body["content_roots"]
+    data = Path(f"report-{label}.txt").read_bytes()
+    if version["artifact_id"] != artifact_id or version["parent_version_refs"] != parents:
+        raise RuntimeError(f"Unexpected report or parent for {label}")
+    if data != f"Quarterly report {label}\n".encode("ascii"):
+        raise RuntimeError(f"Unexpected sample bytes for {label}")
+    if root["kind"] != "blob" or root["content_root_ref"] != version["content_root_ref"]:
+        raise RuntimeError(f"Unexpected content root for {label}")
+    inputs.append((request, body, data))
+    parents = [version["version_id"]]
+
+v1, v2 = (body["version"]["version_id"] for _, body, _ in inputs)
+first, second = (body["provenance_links"] for _, body, _ in inputs)
+derived = {"namespace": "demo", "relation_id": "derived_from", "relation_version": "1"}
+if (first or len(second) != 1 or second[0]["subject_version_ref"] != v2
+        or second[0]["relation_ref"] != derived
+        or second[0]["object"] != {"kind": "artifact_version", "ref": v1}):
+    raise RuntimeError("Expected v2 to be derived from v1")
+
 with initialize("python-source.sqlite") as ledger:
     created = ledger.execute(create_request)
-    assert created["status"] == "COMMITTED"
-    for request, payloads in inputs:
-        result = ledger.execute(request, payloads=payloads)
-        assert result["status"] == "COMMITTED"
-        version_refs.append(result["result_ref"])
+    check_first_write(ledger, create_request, created, "create_artifact", artifact_id)
+    for request, body, data in inputs:
+        blob_ref = body["content_roots"][0]["blob_ref"]
+        result = ledger.execute(request, payloads={blob_ref: data})
+        check_first_write(ledger, request, result, "append_version", body["version"]["version_id"])
 
 with open_ledger("python-source.sqlite") as ledger:
-    for version_ref, (_, payloads) in zip(version_refs, inputs):
-        version = ledger.get_record("version", version_ref)
+    for _, body, data in inputs:
+        expected = body["version"]
+        version = ledger.get_record("version", expected["version_id"])
+        if not matches_record(version, expected):
+            raise RuntimeError("Version does not match the original request")
         root = ledger.get_record("content_root", version["content_root_ref"])
-        assert root["kind"] == "blob"  # 本例固定为单 Blob 内容
-        assert ledger.read_blob(root["blob_ref"]) == payloads[root["blob_ref"]]
+        if root["kind"] != "blob" or [root] != body["content_roots"]:
+            raise RuntimeError("Unexpected content root or BlobRef")
+        if ledger.read_blob(root["blob_ref"]) != data:
+            raise RuntimeError("Report bytes differ")
     verification = ledger.verify()
+    counts = dict(artifacts=1, versions=2, content_roots=2, blobs=2, manifests=0,
+                  provenance_links=1, idempotency_records=3, import_receipts=0)
+    totals = (verification["verified_blob_count"], verification["verified_byte_length"])
+    if (any(type(n) is not int for n in (*verification["counts"].values(), *totals))
+            or verification["counts"] != counts or totals != (2, 40)):
+        raise RuntimeError("Incomplete two-version report")
+    links = ledger.get_history(artifact_id)["provenance_links"]
+    if len(links) != 1 or not matches_record(links[0], second[0]):
+        raise RuntimeError("Stored provenance differs from the original request")
 ```
 
-示例保留原请求 bytes 与原 payload，不根据文件名推导读回路径；真实程序还须按 §5 保存这些输入和业务版本引用。领域失败由既有 `LedgerError` 携带 `code`、`commit_state` 和可选 `details` 抛出；上例不捕获并伪装成功，异常后的核对流程见 §6。两次上下文之间已关闭再打开连接；跨进程重启证据另按 P5 执行。
+本例在新库中创建一份报告并追加两个版本。每次按原操作查询，核对回执中的结果引用、时间和布尔值 `replayed=false`。正常恢复时，原请求返回 `replayed=true` 仍可表示成功，按 §6 核对。两个版本、40 字节、父引用和 `derived_from` 来源关系是[这份合成报告](REUSE_EXAMPLE.md#5-精确读取与内容核对)的预期。只看总数会漏掉父引用缺失的情况。
+
+不要把读回放进 `assert`，Python 的 `-O` 和 `-OO` 会跳过整个表达式。单独运行本例时显式检查仍生效。第 3 节的 walkthrough 自身依赖断言，须按原命令运行。
+
+真实程序还须按 §5 保存这些输入和业务版本引用。示例抛出的 `RuntimeError` 表示调用方发现不符，不能据此判定写入未提交。领域失败由既有 `LedgerError` 携带 `code`、`commit_state` 和可选 `details` 抛出，异常后的核对流程见 §6。两次上下文之间已关闭再打开连接。跨进程重启证据另按 P5 执行。
 
 `with` 只管理连接，不把块内的三次 execute 合成一个事务。如果 v2 登记失败，已经成功的 create 和 v1 仍保留；先核对各次原请求，再决定后续业务动作。不要直接重跑整个初始化块：`python-source.sqlite` 已存在时 initialize 会拒绝，应按当前状态使用 open 和原请求恢复。append 复用全部既有内容而无需传入 bytes 时仍显式传 `payloads={}`；新空 Blob 则须传对应的 `b""`，二者含义不同。
 
@@ -139,7 +206,7 @@ Python `initialize` 和 CLI `init` 同样要求支持同目录硬链接及目录
 CLI 接入应按以下顺序处理结果：
 
 1. 分别捕获 stdout、stderr 和退出状态；同时消费两个输出通道，避免诊断输出阻塞进程。
-2. stdout 按接口规定解析为一行 UTF-8 JSON；stderr 是诊断信息，不拼入 JSON。实际 Blob 内容由 `read-blob` 写入显式输出文件。
+2. 按[接口 §4](INTERFACE_PROFILE.md#4-拟议-python-与-cli-表面)检查 stdout 的原始字节，要求一条紧凑 UTF-8 JSON 和结尾 LF。Python 的 `str.splitlines()` 还会拆开字符串内部合法的 U+0085、U+2028 和 U+2029，不能用它判断响应条数。stderr 单独保留。实际 Blob 内容由 `read-blob` 写入显式输出文件。
 3. 同时核对退出码、`status` 和 `commit_state`；成功写入为 `COMMITTED`，读取等操作为 `OK`，各字段形状见接口 §6。
 4. stdout 缺失、截断、解析失败或进程超时属于结果尚未取得；不能仅凭非零退出码推断写入未提交，转入原请求核对。
 
@@ -153,6 +220,7 @@ CLI 接入应按以下顺序处理结果：
 |---|---|
 | 业务对象到 Artifact ID 的映射 | 调用者生成并保存稳定身份；文件名、摘要或数据路径不能替代该 ID |
 | 实际采用的 Version ID | 报告页面、知识条目或任务结果保存精确版本引用；哪个版本用于业务由消费者决定 |
+| 外部文件的业务清单所用引用（如适用） | 采纳版本时独立保存 §8 所列引用、清单摘要和解析约定。复用既有内容根时，保留首次登记该根和关联记录的依据。经 Manifest 选取内容时另存业务实际选中的 `entry_key`，仅凭原请求和文件字节可能无法还原这次选择 |
 | 原 scope、operation_kind、key 与原请求 | 同一次操作提交前保留，核对或重试继续使用；新业务操作另用新 key，不能拿新 key 猜测重建旧操作 |
 | append 的原始内容 bytes | 保持与原请求的摘要、长度和 BlobRef 对应；不能把后来覆盖的同名文件当成重试输入 |
 | import 的原 package、descriptor 与请求 | 导入核对/重试使用原输入；重新导出得到的新包不等于原包 |
@@ -176,13 +244,15 @@ CLI 接入应按以下顺序处理结果：
 
 `get_operation` 未找到不证明仍在运行或恢复中的旧调用永远不会提交。判定旧调用未提交前，须确认其已停止、连接已恢复并核对提交状态；整个核对过程保留原请求身份。若原成功内容后来损坏，错误可为 `commit_state=committed`，不能据此否认原成功。
 
-成功查询也有边界：get_record/get_history/get_operation 返回 metadata，查询成功不代表关联 bytes 当前完整。先匹配原幂等身份与请求指纹；业务需要使用内容时继续 read_blob，或 verify 全库。提交后仅 Blob bytes 损坏时，原成功操作仍可能查到，内容校验应失败，不能把“查到成功记录”当成“成果可用”。
+成功查询也有边界。get_record/get_history/get_operation 返回 metadata，查询成功不代表关联 bytes 当前完整。先匹配原幂等身份与请求指纹。取用内容时按原引用调用 read_blob，检查整库时用 verify。若本次 append 仅引用既有内容根，指纹不会展开所引用的记录。恢复时还须按[第 8 节](#外部大文件与清单的恢复边界)核对这些记录及外部对象。提交后仅 Blob bytes 损坏时，原成功操作仍可能查到，内容校验应失败。
 
 ## 7. 数据交换、本地与云上边界
 
 独立实例间的交换顺序为：源库 `export_bundle` / `export` → 保存配套 package 与 descriptor → 在目标新库以 `import_bundle` 提交 → 核对 Receipt、精确记录和实际 bytes。传输方式由消费者安排，Ledger 不自动联网。完整格式见 [接口 §7](INTERFACE_PROFILE.md#7-完整字节包与导出)。
 
-目标已有相同 Artifact 时，只接受完全一致的身份、全部版本及来源历史；子集、超集、不同分支均冲突。不要把包导入当作“给另一项目同步最新版本”。原始历史保持不变，新导入会增加本次 Receipt 及成功幂等结果；比较时不能要求导入后所有记录计数与源库完全相等。
+对于**新导入**，目标已有相同 Artifact 时，身份、全部版本及来源历史必须完全一致。子集、超集、不同分支均冲突。新导入会增加本次 Receipt 和成功幂等结果，目标记录总数可以与源库不同。
+
+对于**已成功导入的重放**，按[原请求、原包和原 descriptor](REUSE_EXAMPLE.md#7-完整导出再导入新的-ledger)核对。即使目标后来追加了版本，只要原输入和已提交内容仍通过校验，就返回原 Receipt，不新增记录。重放不会同步后续版本。
 
 A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云主机可以成为同类本机部署的候选位置，但其具体系统、持久磁盘和故障行为仍需验证；临时云容器中的文件不能直接称为长期保存。A1 不让多机共同写 NAS 挂载的同一个 SQLite 文件。
 
@@ -204,6 +274,157 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 | 运行平台 | 最低 Python 3.11；Linux/Python 3.11 为 A1 必验，3.12 是附加项；其他平台未验不宣称支持 |
 
 升级或软件回退前核对 [兼容表](COMPATIBILITY.md)，不直接降级数据库或复制变化中的 SQLite 文件。首个 alpha 没有旧版升级/降级兼容通过声明；未验证的平台仍保持未验证。
+
+### 外部大文件与清单的恢复边界
+
+先按实际字节数核对单个 Blob，再核对版本闭包和传输总量。举例来说，按总码率 10 Mbit/s 估算，60 秒约为 75,000,000 bytes（71.5 MiB），超过单 Blob 限额。准确大小以最终文件为准。拆成多个 Blob 仍受版本闭包和整包上限约束，A1 不提供自动分片或重组。
+
+如果应用在外部保管大文件，可以把**描述文件的业务清单本身**作为普通 Blob 保存。清单应能定位负责保管的存储、稳定对象标识和不可变版本，并记录字节数、摘要算法与摘要。若同一位置可被重写，应另存能锁定该版本的标识。外部版本、保留期限、权限和备份由相应保管方维护。不要把路径或摘要当作 Artifact 身份，也不要把外部对象登记成已有本地载荷的 Blob。业务清单内容不扩展公共 metadata 或 A1 Manifest 字段。
+
+恢复时分两步核验，分别记录结果。
+
+1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L145-L150) 逐项查下表中的记录，与恢复前独立保存的依据比对。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L186-L189) 读取业务清单，核对原始字节摘要后再解析。依据缺失或任一项不符时，先停止并核对来源，不能用待验副本补出预期值。
+2. 在原工作目录不可用的条件下，从独立备份恢复对应外部对象，先核对保管方、对象标识与不可变版本，再核对取回字节的长度和摘要。同路径替换成等长文件、对象丢失或读取被拒时，都不能报告外部文件恢复成功。清单可读与外部对象可取回应分别展示。
+
+| 查找步骤 | 与原始记录比对的内容 |
+| --- | --- |
+| 指定 Version | `version_id`、`artifact_id` 和 `content_root_ref` |
+| 该 ContentRoot | 内容根标识、`kind` 和对应的 `blob_ref` 或 `manifest_ref` |
+| 经 [Manifest](INTERFACE_PROFILE.md#22-七类记录) 取 Blob 时 | 核对原 Manifest 标识和有序条目摘要。按原 `entry_key` 逐字符精确匹配，再核对目标 `blob_ref` |
+
+**不同摘要有不同的核验对象。** 经 A2 快照恢复时，先用[创建时独立保存的摘要](A2_USAGE.md#2-准备目录数据库和摘要)核对归档及恢复库，再查业务清单。多个字段都可为 SHA-256，不能因格式相同而混用。
+
+| 核验对象 | 应比对的内容 |
+| --- | --- |
+| A2 快照 | `verify`、`restore` 的 `expected_manifest_sha256` 对应快照的 `manifest.json` |
+| 恢复出的数据库 | 在消费者写入前，用 `check_restore` 的 `expected_database_sha256` 核对数据库文件 |
+| A1 Manifest（使用时） | [条目摘要](INTERFACE_PROFILE.md#24-状态闭包)覆盖有序 entries 的规范表示，不覆盖各 Blob 实际内容 |
+| 业务清单 Blob | 与预期清单的原始字节摘要核对，解析后才取得外部对象信息 |
+| 外部对象 | 另取指定对象版本的实际字节，按业务清单中的算法、长度和摘要检查 |
+
+在临时合成库中创建、校验并恢复快照，交叉检查 A2 的 `verify` 和 `check_restore`。每个入口传入相应摘要时通过，分别误用其余四种摘要时均返回 `INTEGRITY_FAILURE`。此例使用文件系统分类替身。若恢复返回 `PUBLICATION_UNKNOWN` 或丢失响应，按[失败处理](A2_USAGE.md#6-失败后怎么做)保留目标与原记录，在原路径核对。事后 `check_restore` 成功只能证明当次核对的状态，不能追认此前发布成功，也不表示外部文件已恢复。
+
+**先验证选对了清单。** 为模拟选错库，合成包 A、B 故意复用相同的 Artifact、Version、ContentRoot 和 Blob 标识，第二版清单分别指向 `rev-2` 和 `rev-9`。分别导入空库后，两库均通过自检，版本历史相同，清单等长但摘要不同。实际使用须按[身份约定](INTERFACE_PROFILE.md#1-版本身份与能力边界)分配不冲突的标识，独立保留原引用和摘要。
+
+在已成功导入 A 的目标库中，用以下三种输入对照。两份包各自配有匹配的 descriptor，导入请求未额外提供指纹。两个冲突场景只用于测试，遇到冲突应核对原输入，不要改 key 重试。
+
+| 导入输入 | 预期结果与原因 |
+| --- | --- |
+| A 的原请求配 B | `IDEMPOTENCY_CONFLICT`。原幂等三元组已绑定 A，B 的 metadata 使请求指纹改变 |
+| 独立的新请求配 B，使用未占用的 key 和 Receipt ID | `IDENTITY_CONFLICT`。同一 BlobRef 对应了不同的清单摘要 |
+| A 的原请求配 A | `replayed=true`，返回原 Receipt 和导入时间 |
+
+前两次均为 `not_committed`，原成功记录和清单仍保留。两种冲突在 CLI 中都退出 4，应读取响应的 `code` 区分。若将 B 错配 A 的 descriptor，完整性检查先报 `INTEGRITY_FAILURE`。若 B 配有正确的 descriptor，但请求中显式附上 A 的原指纹，校验先报 `INVALID_INPUT`。详见[指纹与重试规则](INTERFACE_PROFILE.md#6-指纹重试提交与错误)。
+
+**复用内容根时，第二版的回执能证明什么？** 即使直接引用 Blob，更换内容根标识或 BlobRef 后，读出的字节也可能完全相同。经 Manifest 选取内容时，还要核对条目。
+
+本例第一版登记了内容根、Manifest 和两个内容相同的 Blob。第二版只引用已有内容根，`content_roots`、`manifests` 和 `blobs` 均为 `[]`，传入 `payloads={}`。计算第二版的[请求指纹](INTERFACE_PROFILE.md#6-指纹重试提交与错误)时会纳入内容根引用，不展开第一版的条目。导入后重放会检查库内的内容，但无法据此推断业务当初选了哪一项。
+
+合成用例用四个键引用两个 Blob。按[容量规则](INTERFACE_PROFILE.md#3-资源限额)，同一版本内重复引用同一 BlobRef 只计一次，不同 BlobRef 即使字节相同也分别计量。`A` 和 `a` 指向同一 Blob，无法从 BlobRef 倒推选中的键。另两个键的 Unicode 码点分别为 `U+00E9` 和 `U+0065 U+0301`，显示相近却指向不同 Blob。本例选中后者，查找时须保留原字符序列。
+
+在独立合成库中分别改变第一版的记录，固定登记时间和第二版请求。以下各库的第二版操作记录相同，自检和重放都通过，选中条目的清单字节也相同。对照采纳时独立保存的依据，才可发现下列差异。
+
+| 第一版的变化 | 核对 Manifest 标识、条目摘要和选中条目的 BlobRef 时发现的差异 |
+| --- | --- |
+| 未改变 | 无 |
+| 只更换 Manifest 标识，内容根随之指向新标识 | Manifest 标识 |
+| 只颠倒条目顺序并重算摘要 | 有序条目摘要 |
+| 让选中的键指向另一个内容相同的 Blob 并重算摘要 | 有序条目摘要、该键对应的 BlobRef |
+
+实际恢复时，先核对原 Manifest 标识、有序条目摘要、业务选中的 `entry_key` 和该键对应的 BlobRef。任一依据缺失、键找不到或引用不符，都要在调用 `read_blob` 前停止。即使 `A` 和 `a` 指向同一个 Blob，也不能用其中一个替代另一个。
+
+合成回归同时检查实际读取次数和传入的 BlobRef。两种有效选择各读取一次，参数不同。被拒绝的选择不发起读取。测试另做独立的字节对照，用来说明选错引用也可能读到相同内容。
+
+**清单字节一致后，仍要确认含义唯一。** Ledger 将业务清单作为普通 Blob 保存。合成反例在同一个 JSON 对象中先写 `"version":"rev-9"`，再写 `"version":"rev-2"`。即使原始字节和摘要完全一致，取首值和取末值的读者仍会选中不同版本。
+
+以下格式仅用于本例，应用在采纳和恢复时都按同一约定检查。先用独立保留的清单摘要核对原始字节，再解析 UTF-8 JSON。读取外部对象前先确认清单字段完整、含义明确。
+
+- 清单恰含五个字段。`store`、`object_id`、`version` 是非空 Unicode 字符串，`byte_length` 是非负整数，`digest` 描述外部对象的字节。
+- `digest` 恰含 `algorithm` 和 `value`，前者为 `sha256`，后者由 64 个小写十六进制字符组成。两层对象都拒绝重复、缺失和额外字段。字段顺序和空白可以不同，但每份清单都要与各自留存的原始字节摘要匹配。
+- 核对后保留不可变的预期身份、长度和摘要。遇到未知格式时停止，按采纳时的格式约定核对。其他应用可以另定清单格式，无需改变 Ledger 的公共字段。
+
+**清单校验通过后，还要核对外部对象。** 合成示例使用 A1 导出、导入一份只包含业务清单的 Ledger，再由调用方提供外部对象读回结果。第二版清单指向 `item-7` 的 `rev-2`，外部对象内容为 `sample-A`（UTF-8、无换行）。将保管方实际返回的身份和字节与清单对照，不用清单中的预期值填补缺失的读回信息。
+
+| 外部读回 | 预期处置 |
+| --- | --- |
+| 未取得对象 | 记为缺失或不可读，不宣称恢复 |
+| 取得零字节，清单预期 8 字节 | 长度不符，拒绝。不能按缺失处理 |
+| 保管方不符，其余标识和字节均相同 | 来源不符，拒绝 |
+| 版本相同，内容变为 `sample-B` | 等长但摘要不符，拒绝 |
+| 字节相同，换成另一对象 | 身份不符，拒绝 |
+| 对象相同且字节相同，读到 `rev-1` | 版本不符，拒绝 |
+| 正确对象和版本，末尾多一个字节 | 长度不符，拒绝 |
+| 身份、版本、长度及摘要都符合 | 记录本次核验成功，后续实际使用仍需检查权限 |
+
+把 `LEDGER_BUILD_VENV` 设为本机项目环境的绝对路径，从源码根目录运行[合成回归](../tests/test_external_payload_example.py)，可复查两类冲突、原请求重放、直接引用和经 Manifest 复用的内容根、清单格式及上表八种读回条件。外部对象由本地样本提供，未连接实际存储。
+
+```sh
+PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" -m unittest discover -s tests -p 'test_external_payload_example.py' -v
+```
+
+**核对实际使用的字节。** 2026-12-13 用临时库补验上表八种条件。另在核对 `sample-A` 后，将同一路径替换成等长的 `sample-B`。清单和库自检未变，按路径重新打开得到的内容却与已核对的摘要不符。应用应消费刚刚核验的同一份不可变数据。若需重新取回，应锁定对象版本并重新核对。对大文件可以先写入受控暂存区，核对完整长度与摘要后再交付。这项合成验证未连接外部存储。
+
+**零字节也有载荷。** 同轮用新空 Blob 验证 [A1 写入](#4-python-与跨语言调用约定)。漏传对应条目返回 `INVALID_INPUT`，传入一个非空字节返回 `INTEGRITY_FAILURE`，两次均未提交。随后在原请求中传入对应的 `b""`，写入、重放、导出、导入和空内容读回均成功。重放时 `replayed` 从 `false` 变成 `true`，`result_ref` 和 `recorded_at` 不变。按[接口约定](INTERFACE_PROFILE.md#3-资源限额)，声明长度须为整数。判断存在性时应单独检查是否取得内容，再核对字节数及摘要。
+
+**首次写入和已提交后的重放有不同前提。** 对同一份声明空 Blob 的 append 请求，固定原请求字节、作用域和幂等键。左列结果取自首次成功前，右列取自成功后关闭并重开原库。源码和独立安装各跑一遍，均只有一个版本。
+
+| 传给 `execute` 的 `payloads` | 首次写入 | 原成功请求重放 |
+| --- | --- | --- |
+| 省略参数或传 `None` | `INVALID_INPUT` | `INVALID_INPUT` |
+| 空映射 `{}` | `INVALID_INPUT`，新 Blob 缺少内容 | `COMMITTED`，`replayed=true`，核验库内已有内容 |
+| 对应键传入空 `bytearray` 或 `memoryview` | `INVALID_INPUT` | `INVALID_INPUT` |
+| 对应键传入 `b"x"` | `INTEGRITY_FAILURE` | `INTEGRITY_FAILURE` |
+| 对应键传入 `b""` | `COMMITTED`，`replayed=false` | `COMMITTED`，`replayed=true` |
+
+[输入校验](../src/infra_artifact_ledger/service.py#L314-L346)可能在查历史操作前就拒绝本次调用。此时 `not_committed` 只描述这次尝试，原成功记录仍可查到。按[原操作](../src/infra_artifact_ledger/service.py#L163-L175)核对 `idempotency_record.request_fingerprint`，再比对写入回执的 `result_ref` 和 `recorded_at`，并读回空字节。[重放检查](../src/infra_artifact_ledger/service.py#L482-L491)会校验已存内容。响应丢失时仍应保存并重放完整原输入，不能假定首次写入已成功。
+
+**整库恢复和单文件限额应分别验证。** [快照容量用例](../tests/test_snapshot_resources.py#L318-L380)把 6 个 64 MiB 和 1 个单字节载荷分别写入多个版本。整库已验证载荷为 384 MiB + 1 byte。A1 整包导出返回 `RESOURCE_LIMIT`，同一库在 A2 的独立限额内可创建快照、恢复并逐项读回。此例为合成逻辑验证，文件系统分类由测试替身提供，未验证实际存储设备。单 Blob 仍受 64 MiB 限制。外部清单引用的文件仍由保管方单独恢复。
+
+**单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L512-L519)也生效。最后两例分别只改变内容或只改变声明长度，避免两个条件同时失败掩盖漏检。
+
+```python
+import hashlib
+import sys
+from pathlib import Path
+
+src = Path("src").resolve(strict=True)
+sys.path.insert(0, str(src))
+from infra_artifact_ledger import LedgerError, validation
+
+if Path(validation.__file__).resolve() != src / "infra_artifact_ledger/validation.py":
+    raise RuntimeError("Expected the source checkout")
+
+limit = 64 * 1024 * 1024
+
+def check(data, declared, expected, original=None):
+    content = data if original is None else original
+    digest = dict(algorithm="sha256", value=hashlib.sha256(content).hexdigest())
+    blob = dict(blob_ref="blob:sample", byte_length=declared, digest=digest,
+                payload_availability="available")
+    try:
+        validation.check_payload(blob, data)
+    except LedgerError as error:
+        got = error.code, error.details["location"]
+    else:
+        got = ("OK", None)
+    if got != expected:
+        raise RuntimeError((declared, len(data), expected, got))
+    print(declared, len(data), got)
+
+check(b"", 0, ("OK", None))
+check(b"", False, ("INVALID_INPUT", "blob.byte_length"))
+check(b"", 0.0, ("INVALID_INPUT", "blob.byte_length"))
+check(bytes(limit - 1), limit - 1, ("OK", None))
+check(bytes(limit), limit, ("OK", None))
+check(bytes(limit + 1), limit + 1, ("RESOURCE_LIMIT", "blob.byte_length"))
+check(bytes(limit + 1), limit, ("RESOURCE_LIMIT", "payload"))
+check(b"B", 1, ("INTEGRITY_FAILURE", "payload.blob:sample"), original=b"A")
+check(b"A", 2, ("INTEGRITY_FAILURE", "payload.blob:sample"))
+```
+
+2026-12-13 在源码 `9067cad10d232067804fb4e7c90b652eee8832a0` 上复核。空内容和整数 0 通过。即使 `False` 和 `0.0` 在 Python 中与 0 等值，作为声明长度也均被拒绝。上限前一字节和等于上限均通过。后两种超限都返回 `RESOURCE_LIMIT`，出错位置不同。等长内容替换、摘要正确但长度不符均返回 `INTEGRITY_FAILURE`。位置仅用于锁定该版本的内部检查路径。显式异常在 Python 优化模式下仍会报告不符。
+
+示例只做内存校验。公共写入、读回、超限后状态不变、复用 Blob 时的闭包总量及导出边界另由 [实际容量测试](../tests/test_resources.py) 在临时合成库中覆盖。外部大文件的保管与恢复仍需应用另验。
 
 ## 9. P5 接入验收
 

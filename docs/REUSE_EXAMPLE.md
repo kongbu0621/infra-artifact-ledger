@@ -25,7 +25,9 @@ PY
 "$LEDGER_VENV/bin/artifact-ledger" init --db source.sqlite
 ```
 
-这两个文件均为精确 UTF-8/ASCII，末尾只有一个 LF，无 BOM。不要用编辑器将 LF 改为 CRLF。下表摘要已独立计算，并在产品实际写入、指定版本读回和导入后逐字节比较；具体执行记录见验证记录。
+两次建库（此处的源库和 §7 的目标库）都要核对 `init` 的 `data`。预期为 `{"profile":"bounded-local-v0.1","storage_schema_version":1}`。这里的整数 1 是本地存储格式版本，交换文件的传输版本另行核对。
+
+这两个报告文件均为精确 UTF-8/ASCII，末尾只有一个 LF，无 BOM。不要用编辑器将 LF 改为 CRLF。下表摘要已独立计算，并在产品实际写入、指定版本读回和导入后逐字节比较；具体执行记录见验证记录。
 
 | 文件 | 原始字节长度 | SHA-256 |
 |---|---:|---|
@@ -170,7 +172,8 @@ from pathlib import Path
 for name, expected in [("read-v1.txt", b"Quarterly report v1\n"),
                        ("read-v2.txt", b"Quarterly report v2\n")]:
     actual = Path(name).read_bytes()
-    assert actual == expected, name
+    if actual != expected:
+        raise SystemExit(f"Unexpected report bytes in {name}")
     print(name, len(actual), sha256(actual).hexdigest())
 PY
 ```
@@ -213,12 +216,18 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 
 ```sh
 "$LEDGER_VENV/bin/artifact-ledger" export --db source.sqlite --package report-package.json --descriptor report-package-descriptor.json
-"$LEDGER_VENV/bin/artifact-ledger" init --db destination.sqlite
 ```
 
-预期 export 产生完整 package 和独立 descriptor，包含全部历史、原时间、成功幂等记录及两个 Blob 的 bytes。保留这两份原始文件，不手改或重新序列化后沿用旧摘要；新时间由运行时产生，因此这里不伪造完整 package 或 descriptor。缺件、任何摘要/长度不符或整库超过 profile 限额都不能导入；SQLite 文件不充当 package。
+完整 package 包含全部历史、原时间、成功幂等记录和两个 Blob 的 bytes。另一个文件是独立的 descriptor。先限制读取量，descriptor 最多 4 KiB，package 最多 384 MiB。解码 metadata 前，按 Base64 长度和末尾填充计算解码后的字节数，超过 8 MiB 就停止。建目标库前，按[接口 §7](INTERFACE_PROFILE.md#7-完整字节包与导出)核对以下内容。
 
-保存为 `import-report.json`：
+1. `export` 响应的 `data` 只含 `descriptor`，其值与 `report-package-descriptor.json` 解析出的对象一致，传输版本为 `0.1.0`。
+2. 对 `report-package.json` 的完整原始字节（包括空白）计算字节数和 SHA-256，分别与 `package_byte_length` 和 `package_digest` 核对。重新序列化 JSON 会改变核验对象。即使响应和描述文件一致，也要独立核对包本身。
+3. 按严格 UTF-8 JSON 读取 descriptor、package 和解码后的 metadata，拒绝重复字段。核对 metadata 原始字节的长度和摘要，按[接口 §2.1](INTERFACE_PROFILE.md#21-portable-metadata-顶层)核对四个固定字段，再按源库记录核对各集合。导出时记录集合按各自标识升序排列，幂等记录按作用域、操作种类和键排序。本例导出时尚无历史导入回执，仍须写出 `"import_receipts":[]`。
+4. `payloads` 按 BlobRef 升序排列。核对两项各自的引用、Base64 编码、实际长度和摘要，并与 §1 的原始报告逐字节比较。
+
+首次导入可以接受集合次序不同或省略空回执集合的合法输入。只看导入成功会漏掉导出时的这些偏差。改变 metadata 的数组顺序或省略字段会改变导入指纹，重放仍须保留原输入。JSON 排版可以不同，各项长度与摘要按对应的实际字节核对。
+
+保留这两份原始文件，不能用 SQLite 文件代替 package。缺件、任何摘要或长度不符、整库超过 profile 限额时均停止。来源需另行确认。将下方请求保存为 `import-report.json`。
 
 ```json
 {
@@ -231,33 +240,49 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 }
 ```
 
+确认导入请求和两个导出文件与留存的输入一致，再创建目标库并导入。
+
 ```sh
+"$LEDGER_VENV/bin/artifact-ledger" init --db destination.sqlite
 "$LEDGER_VENV/bin/artifact-ledger" write --db destination.sqlite --request import-report.json --package report-package.json --descriptor report-package-descriptor.json
 "$LEDGER_VENV/bin/artifact-ledger" history --db destination.sqlite --artifact-id artifact:quarterly-001
 "$LEDGER_VENV/bin/artifact-ledger" get --db destination.sqlite --kind import_receipt --id receipt:quarterly-copy-001
 "$LEDGER_VENV/bin/artifact-ledger" operation --db destination.sqlite --request query-v2.json
+"$LEDGER_VENV/bin/artifact-ledger" get --db destination.sqlite --kind content_root --id root:quarterly-001-v1
+"$LEDGER_VENV/bin/artifact-ledger" get --db destination.sqlite --kind content_root --id root:quarterly-001-v2
+```
+
+读文件前先核对目标库的引用。按 `history` 中的 Version ID 找到各自的 `content_root_ref`，再把两次 `get` 返回的内容根逐一与原 append 请求比较。只有标识、`kind` 和 `blob_ref` 都相符，才用相应的 BlobRef 读取。命令中列出的是本例的预期值。若两个内容根交换了指向，版本历史和按已知 BlobRef 取得的文件仍可能完全相同，按版本取回的报告却会颠倒。
+
+```sh
 "$LEDGER_VENV/bin/artifact-ledger" read-blob --db destination.sqlite --blob-ref blob:quarterly-001-v1 --output copied-v1.txt
 "$LEDGER_VENV/bin/artifact-ledger" read-blob --db destination.sqlite --blob-ref blob:quarterly-001-v2 --output copied-v2.txt
 "$LEDGER_VENV/bin/artifact-ledger" verify --db destination.sqlite
 ```
 
-预期新写入返回 `COMMITTED`、`operation_kind=import_bundle`、`result_ref=receipt:quarterly-copy-001`、`replayed=false` 和本次导入时间。Receipt 的 `imported_artifact_refs` 为 `["artifact:quarterly-001"]`。目标中的原身份、版本、父关系、来源、字节、历史幂等结果和原时间应与源库一致；本次导入另新增 1 Receipt 和 1 成功幂等记录，因此目标总计 4 幂等记录、1 Receipt，其余计数及 40 bytes 保持一致，不能要求两个 Ledger 全部状态逐字相同。
+预期新写入返回 `COMMITTED`、`operation_kind=import_bundle`、`result_ref=receipt:quarterly-copy-001`、`replayed=false` 和本次导入时间。读回的 Receipt 恰含三个字段。`import_receipt_id` 与原请求和写入响应的 `result_ref` 一致，`recorded_at` 与本次导入时间一致，`imported_artifact_refs` 与源库的 `["artifact:quarterly-001"]` 一致。即使两次查询返回相同的回执，也要逐项核对。
+
+目标中的原身份、版本、父关系、来源、字节、历史幂等结果和原时间应与源库一致。本次导入另新增 1 Receipt 和 1 成功幂等记录，因此目标总计 4 幂等记录、1 Receipt，其余计数及 40 bytes 保持一致。
 
 ```sh
 "$LEDGER_VENV/bin/python" - <<'PY'
 from pathlib import Path
-for original, copied in [("report-v1.txt", "copied-v1.txt"),
-                         ("report-v2.txt", "copied-v2.txt")]:
-    assert Path(original).read_bytes() == Path(copied).read_bytes(), copied
+for label in ("v1", "v2"):
+    expected = f"Quarterly report {label}\n".encode("ascii")
+    for name in (f"report-{label}.txt", f"copied-{label}.txt"):
+        if Path(name).read_bytes() != expected:
+            raise SystemExit(f"Unexpected report bytes in {name}")
 PY
 ```
 
-原样重放 `import-report.json`、**同一份原 package 和 descriptor**，预期返回原 Receipt、原导入时间与 `replayed=true`，计数不再增加。不要重新导出目标库再当作原 import 请求重试，也不要把导入当作增量同步：同 Artifact 的历史子集、超集或不同分支都会冲突。
+两个文件都要与 §1 固定的样本字节比较。若原文件和副本同时被替换成相同的错误内容，只比较两者会漏检。实际业务应在采纳版本时独立保存预期内容或摘要，见[接入指南 §8](USAGE.md#外部大文件与清单的恢复边界)。
+
+首次导入和重放前后都核对 `import-report.json`、package 和 descriptor 三份原文件的字节保持不变。语义指纹不含传输封装，仅凭 `replayed=true` 无法证明文件原样保留。用这三份文件重放，预期返回原 Receipt、原导入时间与 `replayed=true`，计数不再增加。不要重新导出目标库再当作原 import 请求重试，也不要把导入当作增量同步。同 Artifact 的历史子集、超集或不同分支都会冲突。
 
 后续状态变化的验收反例（不在上面的固定计数主流程中）：若成功导入后，目标又合法登记同一 Artifact 的 v3，在原输入与相关持久内容仍完好的条件下，用原 key/原包重试应返回原 Receipt，不因目标历史已增长而拒绝这次重放。若换新 key 与新的 Receipt ID 导入旧包，则是一次新导入，目标多出的 v3 使完整历史不一致，应返回 IDENTITY_CONFLICT。两条分支都不得新增成功记录或覆盖已有历史；原成功重放先于新导入的历史冲突判断。
 
 ## 8. 此示例的验收边界
 
-A1 的确切软件 SHA、wheel 摘要、Python/SQLite 版本、命令/退出码、关键响应和前后计数见 [验证记录](A1_VALIDATION.md)。`tests/installed_walkthrough.py` 从本文提取七份 JSON 输入，执行 25 次已安装 CLI 调用，并运行 USAGE 的实际 Python 代码块；复现命令见 USAGE。其他故障与边界测试分别留证，本教程自身不覆盖全部失败模型。
+A1 的历史软件 SHA、wheel 摘要、Python/SQLite 版本、命令/退出码、关键响应和前后计数见 [验证记录](A1_VALIDATION.md)。当前 `tests/installed_walkthrough.py` 从本文提取七份 JSON 输入，执行 27 次已安装 CLI 调用，并运行接入指南第 4 节的 Python 代码块。复现命令见[接入指南 §3](USAGE.md#3-从安装准备到第一次读回)。其他故障与边界测试分别留证，本教程自身不覆盖全部失败模型。
 
 这说明普通业务程序怎样独立复用同一组件和搬运格式。单机同实现的往返不证明真实 NAS 恢复、多个消费者采用、跨厂商替换或第二实现兼容；这些分别由 A2、A3、A4 取得独立证据。

@@ -84,17 +84,25 @@ class ExternalPayloadExample(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    def export(self, name, raw):
-        # Make the two histories identical, including their timestamps. Give
-        # distinct v2 writes distinct keys so only the Blob record conflicts.
+    def export_versions(self, name, first, second):
+        # Keep timestamps identical across the independent synthetic sources.
         with initialize(self.root / name) as source, patch(
                 "infra_artifact_ledger.service._now", return_value="2026-01-01T00:00:00Z"):
             source.execute(h.encode(h.create()))
-            first, payloads = h.append("v1", sample("rev-1"))
-            source.execute(h.encode(first), payloads=payloads)
-            second, payloads = h.append("v2", raw, ["version:quarterly-v1"], key="append-" + name)
-            source.execute(h.encode(second), payloads=payloads)
-            return h.import_kwargs(source.export_bundle())
+            for request, payloads in (first, second):
+                result = source.execute(h.encode(request), payloads=payloads)
+                operation = walkthrough.operation(source, request)
+                saved = operation["idempotency_record"]
+                walkthrough.check_operation(saved, request)
+                walkthrough.check_write_receipt(result, request, False, saved)
+            return h.import_kwargs(source.export_bundle()), operation
+
+    def export(self, name, raw):
+        # Distinct v2 keys isolate the Blob conflict from operation history.
+        first = h.append("v1", sample("rev-1"))
+        second = h.append("v2", raw, ["version:quarterly-v1"], key="append-" + name)
+        bundle, _ = self.export_versions(name, first, second)
+        return bundle
 
     def import_once(self, target, request, transport):
         result = target.execute(request, **transport)
@@ -147,6 +155,65 @@ class ExternalPayloadExample(unittest.TestCase):
             walkthrough.check_write_receipt(replay, original_request, True, saved["idempotency_record"])
             self.assertEqual(walkthrough.operation(target, original_request), saved)
             self.assertEqual(target.verify(), before)
+
+    def test_reused_root_replay_does_not_identify_the_original_manifest(self):
+        raw = sample("rev-2")
+        first, payloads = h.append("v1", raw)
+        body = first["body"]
+        ref, = payloads
+        other = "blob:alias"
+        # Four keys, two distinct BlobRefs, one byte sequence.
+        payloads[other] = raw
+        body["blobs"].append(dict(body["blobs"][0], blob_ref=other))
+        key = "e\u0301"
+        entries = [dict(entry_key=k, blob_ref=r) for k, r in
+                   (("A", ref), ("a", ref), ("é", other), (key, ref))]
+        original = "manifest:original"
+        retained = dict(manifest_ref=original, digest=h.digest(walkthrough.encoded({"entries": entries})),
+                        blob_ref=ref)
+        root_id = body["version"]["content_root_ref"]
+        second, _ = h.append("v2", b"", ["version:quarterly-v1"])
+        second["body"].update(content_roots=[], blobs=[])
+        second["body"]["version"]["content_root_ref"] = root_id
+        request = h.encode(second)
+
+        saved = None
+        rebound = entries[:-1] + [dict(entry_key=key, blob_ref=other)]
+        for name, manifest_id, ordered, differences in (
+                ("original", original, entries, set()),
+                ("renamed", "manifest:other", entries, {"manifest_ref"}),
+                ("reordered", original, entries[::-1], {"digest"}),
+                ("rebound", original, rebound, {"digest", "blob_ref"})):
+            with self.subTest(name=name), initialize(self.root / name) as target:
+                root = dict(content_root_ref=root_id, kind="manifest", manifest_ref=manifest_id)
+                digest = h.digest(walkthrough.encoded({"entries": ordered}))
+                manifest = dict(manifest_ref=manifest_id, entries=ordered, digest=digest)
+                request_v1 = dict(first, body=dict(body, content_roots=[root], manifests=[manifest]))
+                bundle, source_op = self.export_versions("source-" + name, (request_v1, payloads), (second, {}))
+                if name == "original":
+                    saved = source_op
+                self.assertEqual(source_op, saved)
+                self.import_once(target, h.encode(h.import_request()), bundle)
+                summary = target.verify()
+                self.assertEqual(summary["verified_blob_count"], 2)
+                self.assertEqual(summary["verified_byte_length"], 2 * len(raw))
+
+                self.assertEqual(walkthrough.operation(target, second), saved)
+                replay = target.execute(request, payloads={})
+                walkthrough.check_write_receipt(replay, second, True, saved["idempotency_record"])
+
+                version = target.get_record("version", replay["result_ref"])
+                self.assertEqual(version, saved["result"])
+                restored = target.get_record("content_root", version["content_root_ref"])
+                self.assertEqual(restored, root)
+                actual = target.get_record("manifest", restored["manifest_ref"])
+                self.assertEqual(actual, manifest)
+                selected, = [e["blob_ref"] for e in actual["entries"] if e["entry_key"] == key]
+                found = dict(manifest_ref=actual["manifest_ref"], digest=actual["digest"], blob_ref=selected)
+                self.assertEqual({k for k in retained if retained[k] != found[k]}, differences)
+                # Also read the negative controls to show why bytes alone are insufficient.
+                self.assertEqual(target.read_blob(selected), raw)
+                self.assertEqual(target.verify(), summary)
 
     def test_matching_blob_digest_does_not_resolve_ambiguous_json(self):
         raw = sample("rev-2").replace(b'"version":', b'"version":"rev-9","version":')

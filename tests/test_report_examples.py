@@ -1,5 +1,5 @@
 """Run the report guide's standalone checks, including optimized Python."""
-import hashlib
+import base64
 import json
 from pathlib import Path
 import re
@@ -10,8 +10,10 @@ import unittest
 from unittest.mock import Mock
 
 if __package__:
+    from . import acceptance_helpers as h
     from . import installed_walkthrough as walkthrough
 else:
+    import acceptance_helpers as h
     import installed_walkthrough as walkthrough
 
 
@@ -192,14 +194,15 @@ class ReportExamples(unittest.TestCase):
 
     def test_export_and_replay_use_the_original_files(self):
         # Stub the transport only. The LF and spaces are part of the package digest.
-        raw = b'{"metadata": {"data": "e30="}}\n'
-        digest = dict(algorithm="sha256", value=hashlib.sha256(raw).hexdigest())
-        expected = dict(transport_version="0.1.0", package_byte_length=len(raw), package_digest=digest)
+        records = dict(import_receipts=[])
+        raw = h.repackage(records, {})["package_utf8"] + b" \n"
+        expected = dict(transport_version="0.1.0", package_byte_length=len(raw), package_digest=h.digest(raw))
         request = (self.work / "import-report.json").read_bytes()
 
         def transfer(response, saved, *, change=None, on_replay=False):
             (self.work / "report-package.json").write_bytes(raw)
-            (self.work / "report-package-descriptor.json").write_text(json.dumps(saved, indent=2), encoding="utf-8")
+            descriptor = json.dumps(saved, indent=2).encode()
+            (self.work / "report-package-descriptor.json").write_bytes(descriptor.ljust(4096))
             (self.work / "import-report.json").write_bytes(request)
 
             def cli(command, *args, replayed=False, **kwargs):
@@ -211,11 +214,11 @@ class ReportExamples(unittest.TestCase):
                         path.write_bytes(path.read_bytes() + b" ")
                     return {"replayed": replayed}
 
-            return walkthrough.transfer_report(cli, self.work, request)
+            return walkthrough.transfer_report(cli, self.work, request, records, {})
 
         good = {"descriptor": expected}
         self.assertEqual(transfer(good, expected), {"replayed": False})
-        wrong = dict(expected, package_digest=dict(digest, value="0" * 64))
+        wrong = dict(expected, package_digest=dict(expected["package_digest"], value="0" * 64))
         for response in ({}, dict(good, extra=1), {"descriptor": wrong},
                          {"descriptor": dict(expected, package_byte_length=float(len(raw)))}):
             with self.subTest(response=response), self.assertRaisesRegex(AssertionError, "Export response"):
@@ -229,6 +232,56 @@ class ReportExamples(unittest.TestCase):
                 with self.subTest(name=name, replay=replay):
                     with self.assertRaisesRegex(AssertionError, "Import input changed"):
                         transfer(good, expected, change=name, on_replay=replay)
+
+    def test_invalid_export_stops_before_destination_init(self):
+        from infra_artifact_ledger import initialize
+
+        request = (self.work / "import-report.json").read_bytes()
+        bodies, operations, payloads = {}, {}, {}
+        with initialize(self.work / "source.sqlite") as source:
+            create = (self.work / "create-report.json").read_bytes()
+            source.execute(create)
+            operations["create"] = walkthrough.operation(source, json.loads(create))
+            for label in ("v1", "v2"):
+                raw = (self.work / f"append-{label}.json").read_bytes()
+                original = json.loads(raw)
+                bodies[label] = original["body"]
+                ref = bodies[label]["blobs"][0]["blob_ref"]
+                payloads[ref] = (self.work / f"report-{label}.txt").read_bytes()
+                source.execute(raw, payloads={ref: payloads[ref]})
+                operations[label] = walkthrough.operation(source, original)
+            history = source.get_history(operations["create"]["result"]["artifact_id"])
+            package = source.export_bundle()["package_utf8"]
+        records = walkthrough.report_records(history, bodies, operations)
+        transport = json.loads(package)
+        metadata = json.loads(base64.b64decode(transport["metadata"]["data"]))
+        self.assertEqual(walkthrough.report_bundle(package, records, payloads), metadata)
+
+        def rejected(raw, reason, descriptor=lambda data: data):
+            # Recompute both outer checks so only the intended fault can fail this check.
+            expected = dict(transport_version="0.1.0", package_byte_length=len(raw), package_digest=h.digest(raw))
+            (self.work / "report-package.json").write_bytes(raw)
+            (self.work / "report-package-descriptor.json").write_bytes(descriptor(h.encode(expected)))
+            cli = Mock(return_value={"data": {"descriptor": expected}})
+            with self.assertRaisesRegex(AssertionError, reason):
+                walkthrough.transfer_report(cli, self.work, request, records, payloads)
+            self.assertEqual([call.args[0] for call in cli.call_args_list], ["export"])
+
+        for field in ("versions", "content_roots", "blobs", "idempotency_records"):
+            with self.subTest(field=field):
+                changed = dict(metadata, **{field: metadata[field][::-1]})
+                rejected(h.repackage(changed, payloads)["package_utf8"], field)
+        omitted = {k: v for k, v in metadata.items() if k != "import_receipts"}
+        rejected(h.repackage(omitted, payloads)["package_utf8"], "import_receipts")
+        rejected(h.repackage(metadata, dict(reversed(payloads.items())))["package_utf8"], "transport")
+        rejected(h.repackage(metadata, dict.fromkeys(payloads, b"Quarterly report v9\n"))["package_utf8"], "transport")
+        bad_digest = dict(transport["metadata"], digest=h.digest(b""))
+        rejected(h.encode(dict(transport, metadata=bad_digest)), "transport")
+        rejected(b'{"payloads":[],' + h.encode(transport)[1:], "Duplicate field")
+        rejected(package, "Duplicate field", lambda data: b'{"package_byte_length":0,' + data[1:])
+        rejected(package, "Saved descriptor exceeds", lambda data: data.ljust(4097))
+        (self.work / "import-report.json").write_bytes(request + b" ")
+        rejected(package, "Import input changed")
 
     def test_blob_receipt_must_match_the_selected_append(self):
         body = json.loads((self.work / "append-v1.json").read_bytes())["body"]

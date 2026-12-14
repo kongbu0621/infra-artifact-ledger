@@ -80,7 +80,7 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" tests/test_response_boundaries.py
 
 脚本还用已安装的 Python 库查询每次成功写入的幂等记录，按原请求重算指纹，核对操作身份、结果引用和时间。导入后再逐一核对目标库内的三个历史操作和本次导入记录。这些库查询单独执行，不计入 CLI 次数。
 
-导入指纹使用原包中解码后的完整 metadata。传输核对另用整个 package 文件的原始字节计算长度和 SHA-256，与导出响应和独立 descriptor 分别核对。脚本在导入和重放前后逐字节检查原请求、package 和 descriptor，避免把语义相同的重写文件当作原文件。
+导入指纹使用原包中解码后的完整 metadata。传输核对另用整个 package 文件的原始字节计算长度和 SHA-256，与导出响应和独立 descriptor 分别核对。创建目标库前，脚本按源库历史、原写入请求和成功记录核对导出的八个记录集合及顺序，按两份原始报告核对 payload。建库前、导入和重放前后都逐字节检查原请求、package 和 descriptor，避免把语义相同的重写文件当作原文件。
 
 源库和目标库的历史若同时漏掉同一条来源关系，两份结果仍会相等。脚本按原请求逐条读取 Artifact、Version 和 ProvenanceLink，核对各自的字段，保留各条记录自己的登记时间，再按[接口约定](INTERFACE_PROFILE.md#4-拟议-python-与-cli-表面)的 ID 顺序检查库和 CLI 的完整历史。
 

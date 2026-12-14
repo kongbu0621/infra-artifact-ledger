@@ -143,7 +143,58 @@ def check_operation(saved, request, bundle=None):
         raise AssertionError("Operation identity or fingerprint differs from the submitted request")
 
 
-def transfer_report(cli, work, request):
+def report_records(history, bodies, operations):
+    """Expected export collections from the source reads and the two original appends."""
+    def ordered(rows, *fields):
+        return sorted(rows, key=lambda row: tuple(row[field] for field in fields))
+
+    return dict(
+        artifacts=[history["artifact"]], versions=history["versions"],
+        provenance_links=history["provenance_links"], manifests=[], import_receipts=[],
+        content_roots=ordered((b["content_roots"][0] for b in bodies.values()), "content_root_ref"),
+        blobs=ordered((b["blobs"][0] for b in bodies.values()), "blob_ref"),
+        idempotency_records=ordered((op["idempotency_record"] for op in operations.values()),
+                                    "idempotency_scope_ref", "operation_kind", "idempotency_key"),
+    )
+
+
+def export_json(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise AssertionError("Duplicate field in report export")
+        return result
+
+    def invalid_number(value):
+        raise AssertionError(f"Expected integer JSON numbers in report export, got {value}")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                      parse_float=invalid_number, parse_constant=invalid_number)
+
+
+def report_bundle(package, records, payloads):
+    """Check this fixed report before init. An importer can accept other collection orders."""
+    def content(raw):
+        return dict(encoding="base64", data=base64.b64encode(raw).decode("ascii"), byte_length=len(raw),
+                    digest=dict(algorithm="sha256", value=hashlib.sha256(raw).hexdigest()))
+
+    transport = export_json(package)
+    metadata = base64.b64decode(transport["metadata"]["data"], validate=True)
+    if len(metadata) > 8 * 1024**2:
+        raise AssertionError("Report metadata exceeds 8 MiB")
+    # The digest covers the actual metadata bytes, not a serialization of the parsed records.
+    expected = dict(transport_version="0.1.0", profile="bounded-local-v0.1", metadata=content(metadata),
+                    payloads=[dict(blob_ref=ref, **content(payloads[ref])) for ref in sorted(payloads)])
+    if encoded(transport) != encoded(expected):
+        raise AssertionError("Report transport differs from the metadata bytes or original payloads")
+    bundle = export_json(metadata)
+    for collection, rows in records.items():
+        if encoded(bundle.get(collection)) != encoded(rows):
+            raise AssertionError(f"Unexpected report export collection: {collection}")
+    return bundle
+
+
+def transfer_report(cli, work, request, records, payloads):
     package_path = work / "report-package.json"
     descriptor_path = work / "report-package-descriptor.json"
     request_path = work / "import-report.json"
@@ -151,15 +202,18 @@ def transfer_report(cli, work, request):
     exported = cli("export", "--db", "source.sqlite", *files)
     package = package_path.read_bytes()
     descriptor = descriptor_path.read_bytes()
+    if len(package) > 384 * 1024**2:
+        raise AssertionError("Report package exceeds 384 MiB")
+    if len(descriptor) > 4096:
+        raise AssertionError("Saved descriptor exceeds 4 KiB")
     # The descriptor covers the exact file, including any JSON whitespace.
     expected = {"transport_version": "0.1.0", "package_byte_length": len(package),
                 "package_digest": {"algorithm": "sha256", "value": hashlib.sha256(package).hexdigest()}}
     if encoded(exported["data"]) != encoded({"descriptor": expected}):
         raise AssertionError("Export response differs from the package bytes")
-    if encoded(json.loads(descriptor.decode("utf-8"))) != encoded(expected):
+    if encoded(export_json(descriptor)) != encoded(expected):
         raise AssertionError("Saved descriptor differs from the package bytes")
-    metadata = json.loads(package)["metadata"]
-    bundle = json.loads(base64.b64decode(metadata["data"], validate=True))
+    bundle = report_bundle(package, records, payloads)
 
     # The semantic fingerprint alone cannot prove the same files were replayed.
     originals = {request_path: request, package_path: package, descriptor_path: descriptor}
@@ -169,6 +223,7 @@ def transfer_report(cli, work, request):
             if path.read_bytes() != raw:
                 raise AssertionError(f"Import input changed: {path.name}")
 
+    check_inputs()
     cli("init", "--db", "destination.sqlite")
     args = ("write", "--db", "destination.sqlite", "--request", request_path.name, *files)
     check_inputs()
@@ -266,7 +321,9 @@ def main() -> None:
         assert rejected["code"] == "IDEMPOTENCY_CONFLICT"
         query = cli("operation", "--db", "source.sqlite", "--request", "query-v2.json")["data"]
         assert query == operations["append-v2.json"]
-        receipt = transfer_report(cli, work, inputs["import-report.json"])
+        records = report_records(history, bodies, operations)
+        payloads = {body["blobs"][0]["blob_ref"]: reports[n] for n, body in bodies.items()}
+        receipt = transfer_report(cli, work, inputs["import-report.json"], records, payloads)
         copied = cli("history", "--db", "destination.sqlite", "--artifact-id", artifact_id)["data"]
         assert copied == history, "Imported CLI history differs from the original report records"
         assert cli("operation", "--db", "destination.sqlite", "--request", "query-v2.json")["data"] == query

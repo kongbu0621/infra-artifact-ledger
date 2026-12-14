@@ -218,18 +218,16 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 "$LEDGER_VENV/bin/artifact-ledger" export --db source.sqlite --package report-package.json --descriptor report-package-descriptor.json
 ```
 
-完整 package 包含全部历史、原时间、成功幂等记录和两个 Blob 的 bytes。另一个文件是独立的 descriptor。建目标库前，按[接口 §7](INTERFACE_PROFILE.md#7-完整字节包与导出)核对两项。
+完整 package 包含全部历史、原时间、成功幂等记录和两个 Blob 的 bytes。另一个文件是独立的 descriptor。建目标库前，按[接口 §7](INTERFACE_PROFILE.md#7-完整字节包与导出)核对以下内容。
 
 1. `export` 响应的 `data` 只含 `descriptor`，其值与 `report-package-descriptor.json` 解析出的对象一致，传输版本为 `0.1.0`。
 2. 对 `report-package.json` 的完整原始字节（包括空白）计算字节数和 SHA-256，分别与 `package_byte_length` 和 `package_digest` 核对。重新序列化 JSON 会改变核验对象。即使响应和描述文件一致，也要独立核对包本身。
+3. 按严格 UTF-8 JSON 读取 descriptor、package 和解码后的 metadata，拒绝重复字段。核对解码后的 metadata 原始字节长度和摘要，并按源库记录核对各集合。导出时记录集合按各自标识升序排列，幂等记录按作用域、操作种类和键排序。本例导出时尚无历史导入回执，仍须写出 `"import_receipts":[]`。
+4. `payloads` 按 BlobRef 升序排列。核对两项各自的引用、Base64 编码、实际长度和摘要，并与 §1 的原始报告逐字节比较。
 
-保留这两份原始文件，不能用 SQLite 文件代替 package。缺件、任何摘要或长度不符、整库超过 profile 限额时均停止。该检查只核对传输完整性，来源需另行确认。确认后初始化目标库。
+首次导入可以接受集合次序不同或省略空回执集合的合法输入。只看导入成功会漏掉导出时的这些偏差。改变 metadata 的数组顺序或省略字段会改变导入指纹，重放仍须保留原输入。JSON 排版可以不同，各项长度与摘要按对应的实际字节核对。
 
-```sh
-"$LEDGER_VENV/bin/artifact-ledger" init --db destination.sqlite
-```
-
-保存为 `import-report.json`：
+保留这两份原始文件，不能用 SQLite 文件代替 package。缺件、任何摘要或长度不符、整库超过 profile 限额时均停止。来源需另行确认。将下方请求保存为 `import-report.json`。
 
 ```json
 {
@@ -242,7 +240,10 @@ test "$LEDGER_CONFLICT_EXIT" -eq 4
 }
 ```
 
+确认导入请求和两个导出文件与留存的输入一致，再创建目标库并导入。
+
 ```sh
+"$LEDGER_VENV/bin/artifact-ledger" init --db destination.sqlite
 "$LEDGER_VENV/bin/artifact-ledger" write --db destination.sqlite --request import-report.json --package report-package.json --descriptor report-package-descriptor.json
 "$LEDGER_VENV/bin/artifact-ledger" history --db destination.sqlite --artifact-id artifact:quarterly-001
 "$LEDGER_VENV/bin/artifact-ledger" get --db destination.sqlite --kind import_receipt --id receipt:quarterly-copy-001

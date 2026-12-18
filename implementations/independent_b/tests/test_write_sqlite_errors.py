@@ -2,6 +2,7 @@
 
 Faults affect new synthetic databases only; A and B use the same public oracle.
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import json
 from pathlib import Path
@@ -9,6 +10,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Event
+import time
 import unittest
 from unittest.mock import patch
 
@@ -157,6 +160,39 @@ class WriteSQLiteErrorTests(unittest.TestCase):
                     finally:
                         if real.in_transaction:
                             real.execute('ROLLBACK')
+
+    def test_short_reader_at_commit_does_not_force_a_rollback(self):
+        owner, attribute = connection_slot(self.ledger)
+        writer = getattr(owner, attribute)
+        ready, committing = Event(), Event()
+
+        def reader():
+            with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+                db.execute('BEGIN')
+                db.execute('SELECT name FROM sqlite_master').fetchall()
+                ready.set()
+                self.assertTrue(committing.wait(5))
+                # Keep the shared lock briefly after the writer enters COMMIT.
+                time.sleep(0.05)
+                db.execute('ROLLBACK')
+
+        request = wire(create('artifact:contended', key='contended'))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(reader)
+            self.assertTrue(ready.wait(5))
+            writer.set_trace_callback(lambda sql: committing.set() if sql == 'COMMIT' else None)
+            try:
+                outcome = self.ledger.execute(request)
+            finally:
+                writer.set_trace_callback(None)
+            task.result()
+        self.assertFalse(outcome['replayed'])
+        self.assertFalse(writer.in_transaction)
+        with open_ledger(self.path) as reopened:
+            result = reopened.get_operation('demo:scope', 'create_artifact', 'contended')
+            self.assertEqual(result['result']['artifact_id'], 'artifact:contended')
+            self.assertTrue(reopened.execute(request)['replayed'])
+            self.assertEqual(reopened.verify()['counts']['idempotency_records'], 4)
 
     def test_begin_busy_and_unconfirmed_cleanup_are_distinct(self):
         owner, attribute = connection_slot(self.ledger)

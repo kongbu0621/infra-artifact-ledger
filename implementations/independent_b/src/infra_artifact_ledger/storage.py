@@ -47,8 +47,10 @@ def connect(path):
               and int.from_bytes(header[68:72], 'big') == APPLICATION_ID
               and int.from_bytes(header[60:64], 'big') == 1,
               'not an independent B database; use portable import', 'UNSUPPORTED_VERSION')
+    # A competing writer briefly takes a shared lock before it can reserve
+    # the database. Give COMMIT time to outlast that lock without replaying.
     db = sqlite3.connect('file:' + quote(str(path), safe='/') + '?mode=rw',
-                         uri=True, isolation_level=None, timeout=0)
+                         uri=True, isolation_level=None, timeout=5.0)
     try:
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA trusted_schema=OFF')
@@ -168,9 +170,10 @@ def read_error_code(exc):
     if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
         return 'BUSY'
     # Python rejects closed or foreign-thread handles without a SQLite code.
-    # Those connection errors do not establish stored-data corruption.
+    # A cancelled read or denied connection also says nothing about integrity.
     if code in (0, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN,
-                sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM):
+                sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM, sqlite3.SQLITE_AUTH,
+                sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_ABORT):
         return 'IO_ERROR'
     return 'INTEGRITY_FAILURE'
 

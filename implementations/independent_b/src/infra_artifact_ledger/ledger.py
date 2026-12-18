@@ -98,18 +98,19 @@ class Ledger:
                 raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored object: ' + str(identity)) from exc
         return objects
 
-    def _operations(self):
-        operations = {}
+    def _operation_rows(self):
         for scope, kind, key, document in self._db.execute('SELECT scope, kind, request_key, document FROM b_operations'):
             try:
                 value = c.parse(document)
                 c.operation(value)
                 triple = c.operation_identity(value)
                 c.require(triple == (scope, kind, key), 'stored operation identity', 'INTEGRITY_FAILURE')
-                operations[triple] = value
             except c.LedgerError as exc:
                 raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored operation') from exc
-        return operations
+            yield triple, value
+
+    def _operations(self):
+        return dict(self._operation_rows())
 
     def _record(self, kind, identity):
         c.require(type(kind) is str and kind in c.KINDS, 'record kind')
@@ -165,8 +166,13 @@ class Ledger:
     @_read
     def get_operation(self, scope, kind, key):
         query = dict(idempotency_scope_ref=scope, operation_kind=kind, idempotency_key=key)
-        op = self._operation(c.operation_identity(query))
-        c.require(op is not None, 'operation not found', 'NOT_FOUND')
+        triple = c.operation_identity(query)
+        op = self._operation(triple)
+        if op is None:
+            # A missing index entry is not proof that the receipt is absent.
+            for stored, _ in self._operation_rows():
+                c.require(stored != triple, 'operation lookup missed a receipt', 'INTEGRITY_FAILURE')
+            raise c.LedgerError('NOT_FOUND', 'operation not found')
         objects, _ = self._checked_metadata()
         return c.success_data(dict(idempotency_record=op, result=objects[op['result_ref']][1]))
 

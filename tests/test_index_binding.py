@@ -78,6 +78,22 @@ class IndexBindingTests(unittest.TestCase):
         )
         self.assertEqual(failure.details["result_ref"], self.identities[0])
 
+    def test_missing_operation_checks_the_original_key_against_stored_receipts(self):
+        key = "追加\0v2"
+        self.ledger.execute(encode(create("artifact:third", key)))
+        def lookup():
+            return self.ledger.get_operation(SCOPE, "create_artifact", key)
+        with self.assertRaises(LedgerError) as absent:
+            self.ledger.get_operation(SCOPE, "create_artifact", "追加\0v3")
+        self.assertEqual((absent.exception.code, absent.exception.commit_state), ("NOT_FOUND", "not_applicable"))
+        self.assertEqual(lookup()["result"]["artifact_id"], "artifact:third")
+        self.ledger._store.begin(write=True)
+        self.ledger._store.execute("UPDATE operations SET key=? WHERE key=?", ("追加\0v3", key))
+        self.ledger._store.commit()
+        self.assert_rejected(lookup, "not_applicable")
+        self.assert_rejected(lambda: self.ledger.get_operation(SCOPE, "create_artifact", "追加\0v3"),
+                             "not_applicable")
+
     def test_correct_rows_remain_readable_verifiable_and_exportable(self):
         before = self.snapshot()
         self.assertEqual(self.ledger.verify()["counts"]["artifacts"], 2)

@@ -3,7 +3,7 @@
 Only fresh synthetic copies are altered. Private SQL is used solely for fault
 injection into either independent format; outcomes use the public contract.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import copy
 from pathlib import Path
 import shutil
@@ -171,6 +171,34 @@ class ReplayRecordTests(unittest.TestCase):
             value['request_fingerprint'] = 'invalid'
             self.change_operation(path, value)
             self.assert_replay_rejected(path, ledger, self.imported)
+
+    def test_displaced_operation_is_not_an_absent_request(self):
+        request = self.calls[1][0]
+        original = tuple(request[key] for key in ('idempotency_scope_ref', 'operation_kind', 'idempotency_key'))
+        for index, replacement in enumerate(('scope:other', 'create_artifact', 'other:key')):
+            with self.subTest(index=index), self.isolated_case() as (path, ledger):
+                shifted = list(original)
+                shifted[index] = replacement
+                with self.assertRaises(LedgerError) as absent:
+                    ledger.get_operation(*shifted)
+                self.assertEqual((absent.exception.code, absent.exception.commit_state), ('NOT_FOUND', 'not_applicable'))
+                self.assertEqual(ledger.get_operation(*original)['result']['version_id'], 'source:version')
+                with closing(sqlite3.connect(path)) as db, db:
+                    is_b = db.execute("SELECT name FROM sqlite_master WHERE name='b_operations'").fetchone()
+                    table, key = ('b_operations', 'request_key') if is_b else ('operations', 'key')
+                    column = ('scope', 'kind', key)[index]
+                    result = db.execute(f'UPDATE {table} SET {column}=? WHERE scope=? AND kind=? AND {key}=?',
+                                        (replacement, *original))
+                    self.assertEqual(result.rowcount, 1)
+                before = path.read_bytes()
+                with open_ledger(path) as reopened:
+                    for handle in (ledger, reopened):
+                        for identity in (original, shifted):
+                            with self.assertRaises(LedgerError) as caught:
+                                handle.get_operation(*identity)
+                            self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                             ('INTEGRITY_FAILURE', 'not_applicable'))
+                self.assertEqual(path.read_bytes(), before)
 
     def test_dangling_operation_result_is_not_an_absent_request(self):
         for call in self.calls:

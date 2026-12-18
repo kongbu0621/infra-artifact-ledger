@@ -166,6 +166,15 @@ class Ledger:
             validate_operation_query(query)
             record = self._store.operation(scope, kind, key)
             if record is None:
+                # A displaced lookup key can hide a committed request. Check
+                # the receipt rows in this snapshot without reading payloads.
+                for stored in self._store.operation_records():
+                    try:
+                        validate_record("idempotency_record", stored)
+                    except LedgerError as error:
+                        raise LedgerError("INTEGRITY_FAILURE", "Stored successful operation is invalid.") from error
+                    if _tuple(stored) == (scope, kind, key):
+                        raise LedgerError("INTEGRITY_FAILURE", "Operation lookup missed a stored receipt.")
                 raise LedgerError("NOT_FOUND", "No successful operation with this identity was found.")
             # Metadata integrity is checked, but deliberately no Blob is read.
             self._metadata()

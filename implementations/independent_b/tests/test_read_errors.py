@@ -26,6 +26,9 @@ CASES = (
     (sqlite3.SQLITE_CANTOPEN, 'IO_ERROR'),
     (sqlite3.SQLITE_READONLY, 'IO_ERROR'),
     (sqlite3.SQLITE_PERM, 'IO_ERROR'),
+    (sqlite3.SQLITE_INTERRUPT, 'IO_ERROR'),
+    (sqlite3.SQLITE_ABORT_ROLLBACK, 'IO_ERROR'),
+    (sqlite3.SQLITE_AUTH, 'IO_ERROR'),
     (sqlite3.SQLITE_BUSY, 'BUSY'),
     (sqlite3.SQLITE_LOCKED_SHAREDCACHE, 'BUSY'),
     (sqlite3.SQLITE_CORRUPT, 'INTEGRITY_FAILURE'),
@@ -78,6 +81,33 @@ class ReadErrorTests(unittest.TestCase):
                         self.assertEqual(self.ledger.read_blob('blob:one'), b'original\x00\xff')
         self.assertEqual(self.ledger.verify()['counts']['idempotency_records'], 2)
 
+    def test_interrupted_operation_scan_is_not_corruption(self):
+        db = self.ledger._db
+        before = self.path.read_bytes()
+        for key in ('append', 'absent'):
+            with self.subTest(key=key):
+                scanning = False
+
+                def trace(statement):
+                    nonlocal scanning
+                    scanning = ' FROM b_operations' in statement and ' WHERE ' not in statement
+
+                db.set_trace_callback(trace)
+                db.set_progress_handler(lambda: int(scanning), 1)
+                try:
+                    with self.assertRaises(LedgerError) as caught:
+                        self.ledger.get_operation('demo:scope', 'append_version', key)
+                finally:
+                    db.set_progress_handler(None, 0)
+                    db.set_trace_callback(None)
+                error = caught.exception
+                self.assertEqual(error.__cause__.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+                self.assertEqual((error.code, error.commit_state), ('IO_ERROR', 'not_applicable'))
+                self.assertFalse(db.in_transaction)
+                recorded = self.ledger.get_operation('demo:scope', 'append_version', 'append')
+                self.assertEqual(recorded['result']['version_id'], 'version:one')
+                self.assertEqual(self.path.read_bytes(), before)
+
     def test_open_failures_preserve_category_and_existing_database(self):
         before = self.path.read_bytes()
         for code, expected in CASES:
@@ -103,6 +133,7 @@ with patch.object(storage.sqlite3, 'connect', side_effect=error):
 sys.exit(code)
 '''
         for code, expected, exit_code in ((sqlite3.SQLITE_IOERR_READ, 'IO_ERROR', 1),
+                                          (sqlite3.SQLITE_INTERRUPT, 'IO_ERROR', 1),
                                           (sqlite3.SQLITE_BUSY, 'BUSY', 6),
                                           (sqlite3.SQLITE_CORRUPT, 'INTEGRITY_FAILURE', 5)):
             with self.subTest(code=code):

@@ -509,16 +509,10 @@ class Ledger:
             collection, _ = KINDS[record_kind]
             for item in body[collection]:
                 record = {**item, "recorded_at": timestamp} if record_kind == "provenance_link" else item
-                if record_kind == "provenance_link" and record["subject_version_ref"] != version["version_id"]:
-                    raise LedgerError("INVALID_INPUT", "Append provenance must have the new Version as its subject.")
                 additions.append((record_kind, record))
         accepted = []
-        seen = set()
         for record_kind, record in additions:
             identity = record[KINDS[record_kind][1]]
-            if identity in seen:
-                raise LedgerError("INVALID_INPUT", "Owned ID is repeated within the append request.")
-            seen.add(identity)
             previous = existing.get(identity)
             if previous is not None:
                 if record_kind in ("version", "provenance_link") or previous != (record_kind, record):
@@ -528,9 +522,12 @@ class Ledger:
         combined = {name: list(value) if isinstance(value, list) else value for name, value in current.items()}
         for record_kind, record in accepted:
             combined[KINDS[record_kind][0]].append(record)
-        validate_metadata(combined)
+        # Check membership in this version before the whole graph. An extra
+        # record is invalid input whether or not another version already uses it.
         refs = content_blob_refs(combined, version)
         all_records = _record_map(combined)
+        if any(ref not in all_records or all_records[ref][0] != "blob" for ref in refs):
+            raise LedgerError("INTEGRITY_FAILURE", "Version content does not resolve to a Blob.")
         root = all_records[version["content_root_ref"]][1]
         for record in body["content_roots"]:
             if record["content_root_ref"] != version["content_root_ref"]:
@@ -540,6 +537,7 @@ class Ledger:
                 raise LedgerError("INVALID_INPUT", "Append includes an unrelated Manifest.")
         if any(record["blob_ref"] not in refs for record in body["blobs"]) or not supplied.keys() <= refs:
             raise LedgerError("INVALID_INPUT", "Append includes content outside the new Version closure.")
+        validate_metadata(combined)
         if sum(all_records[ref][1]["byte_length"] for ref in refs) > MAX_PAYLOAD:
             raise LedgerError("RESOURCE_LIMIT", "Version content closure exceeds 256 MiB.")
         missing = min((ref for ref in refs if ref not in existing and ref not in supplied), default=None)

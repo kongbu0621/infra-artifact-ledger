@@ -244,7 +244,19 @@ CLI 接入应按以下顺序处理结果：
 
 `get_operation` 未找到不证明仍在运行或恢复中的旧调用永远不会提交。判定旧调用未提交前，须确认其已停止、连接已恢复并核对提交状态；整个核对过程保留原请求身份。若原成功内容后来损坏，错误可为 `commit_state=committed`，不能据此否认原成功。
 
+如果成功记录仍在，但结果引用已失效、指向错误类型或所需的内容根缺失，查询操作或相关历史会报告 `INTEGRITY_FAILURE/not_applicable`。保留原请求和现场，先核对元数据。若只有正文的字节损坏，仍能查询历史提交，读取正文时会报告完整性错误。
+
 首次追加版本时，清单里每个新 Blob 都要提供字节。漏传时返回 `INVALID_INPUT/not_committed`，不进入已有内容的字节核验。
+
+追加版本被拒绝时，先确认出错的是哪一层。下表每行只改变一个条件，均为 `not_committed`。
+
+| 追加请求中的问题 | 返回码 | CLI 退出码 |
+|---|---|---|
+| 同一请求重复声明一条记录的 ID，或不同类型的记录占用同一 ID | `IDENTITY_CONFLICT` | 4 |
+| 传入本版未使用的内容根、清单或 Blob 记录，或在载荷映射中重复提供同一 BlobRef | `INVALID_INPUT` | 2 |
+| 本版引用的内容不存在，或来源关系的主体没有指向本次新版本 | `INTEGRITY_FAILURE` | 5 |
+
+清单内不同的条目键可以引用同一 Blob。不要为每次引用重复声明 Blob 记录或重复交付字节。
 
 重放引用多个已有 Blob 的版本时，先核对这次重传的所有字节，再逐个核验库内内容。例如，清单引用甲、乙两项，库内甲已损坏，本次重传的乙也有误。此时返回 `INTEGRITY_FAILURE/not_committed`，原提交记录仍保留。用正确的原输入重放时，库内甲的损坏会触发 `INTEGRITY_FAILURE/committed` 并保留原 `result_ref`。两次都不会修补旧内容或增加版本。
 
@@ -384,7 +396,7 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" -m unittest discover -s tests -p 
 
 **整库恢复和单文件限额应分别验证。** [快照容量用例](../tests/test_snapshot_resources.py#L318-L380)把 6 个 64 MiB 和 1 个单字节载荷分别写入多个版本。整库已验证载荷为 384 MiB + 1 byte。A1 整包导出返回 `RESOURCE_LIMIT`，同一库在 A2 的独立限额内可创建快照、恢复并逐项读回。此例为合成逻辑验证，文件系统分类由测试替身提供，未验证实际存储设备。单 Blob 仍受 64 MiB 限制。外部清单引用的文件仍由保管方单独恢复。
 
-**单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L512-L519)也生效。最后两例分别只改变内容或只改变声明长度，避免两个条件同时失败掩盖漏检。
+**单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L516-L523)也生效。最后两例分别只改变内容或只改变声明长度，避免两个条件同时失败掩盖漏检。
 
 ```python
 import hashlib

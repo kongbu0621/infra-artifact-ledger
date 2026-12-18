@@ -172,6 +172,38 @@ class ReplayRecordTests(unittest.TestCase):
             self.change_operation(path, value)
             self.assert_replay_rejected(path, ledger, self.imported)
 
+    def test_dangling_operation_result_is_not_an_absent_request(self):
+        for call in self.calls:
+            for target in ('missing:object', 'source:blob'):
+                with self.subTest(kind=call[0]['operation_kind'], target=target), self.isolated_case() as (path, ledger):
+                    operation = self.operation(ledger, call[0])
+                    operation['result_ref'] = target
+                    self.change_operation(path, operation)
+                    before = path.read_bytes()
+                    with self.assertRaises(LedgerError) as caught:
+                        self.operation(ledger, call[0])
+                    self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                     ('INTEGRITY_FAILURE', 'not_applicable'))
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assert_replay_rejected(path, ledger, call, operation)
+
+    def test_history_and_operation_reject_a_version_with_missing_content_root(self):
+        with self.isolated_case() as (path, ledger):
+            request = self.calls[1][0]
+            record = ledger.get_record('version', 'source:version')
+            record['content_root_ref'] = 'missing:root'
+            self.change_record(path, 'source:version', record)
+            before = path.read_bytes()
+            for name, read in (('history', lambda: ledger.get_history('source:artifact')),
+                               ('operation', lambda: self.operation(ledger, request))):
+                with self.subTest(read=name):
+                    with self.assertRaises(LedgerError) as caught:
+                        read()
+                    self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                     ('INTEGRITY_FAILURE', 'not_applicable'))
+                    self.assertEqual(path.read_bytes(), before)
+            self.assert_replay_rejected(path, ledger, self.calls[1])
+
     def test_valid_later_append_keeps_original_import_replayable(self):
         with self.isolated_case() as (_, ledger):
             request = append(version='version:later', key='later')

@@ -137,10 +137,17 @@ class Ledger:
     def get_record(self, kind, id):
         return c.success_data(self._record(kind, id))
 
+    def _checked_metadata(self):
+        # A successful operation must resolve to an intact metadata graph.
+        # Payload damage is checked separately and cannot erase a receipt.
+        objects, operations = self._objects(), self._operations()
+        c.graph(objects, operations)
+        return objects, operations
+
     @_read
     def get_history(self, artifact_id):
         artifact = self._record('artifact', artifact_id)
-        objects = self._objects()
+        objects, _ = self._checked_metadata()
         return c.success_data(_history(objects, artifact_id, artifact))
 
     def _operation(self, triple):
@@ -160,7 +167,8 @@ class Ledger:
         query = dict(idempotency_scope_ref=scope, operation_kind=kind, idempotency_key=key)
         op = self._operation(c.operation_identity(query))
         c.require(op is not None, 'operation not found', 'NOT_FOUND')
-        return c.success_data(dict(idempotency_record=op, result=self._record(c.RESULT[kind], op['result_ref'])))
+        objects, _ = self._checked_metadata()
+        return c.success_data(dict(idempotency_record=op, result=objects[op['result_ref']][1]))
 
     @_read
     def read_blob(self, blob_ref):
@@ -249,9 +257,12 @@ class Ledger:
                     c.require(type(body[collection]) is list, collection)
                     for item in body[collection]:
                         c.record(object_kind, item, new=object_kind == 'provenance_link')
-                        c.require(item[id_key] not in incoming, 'duplicate append ID', 'IDENTITY_CONFLICT')
+                        c.require(item[id_key] not in incoming and item[id_key] != body['version']['version_id'],
+                                  'duplicate append ID', 'IDENTITY_CONFLICT')
+                        if object_kind == 'provenance_link':
+                            c.require(item['subject_version_ref'] == body['version']['version_id'],
+                                      'provenance subject', 'INTEGRITY_FAILURE')
                         incoming[item[id_key]] = (object_kind, item)
-                c.require(body['version']['version_id'] not in incoming, 'version ID collision', 'IDENTITY_CONFLICT')
                 for identity, raw in frozen.items():
                     if identity in incoming:
                         c.require(incoming[identity][0] == 'blob', 'payload identity type')
@@ -280,8 +291,7 @@ class Ledger:
                 # Establish the known commit before checking retained metadata.
                 # Damage to other records cannot turn it into an uncommitted write.
                 replaying = True
-            objects, operations = self._objects(), self._operations()
-            c.graph(objects, operations)
+            objects, operations = self._checked_metadata()
             if replaying:
                 _check_replay_records(original, body, incoming, incoming_ops, objects, operations)
                 # A successful receipt replays before complete-history comparison:
@@ -325,7 +335,6 @@ class Ledger:
                 for identity, (object_kind, value) in incoming.items():
                     if object_kind == 'provenance_link':
                         c.require(identity not in objects, 'provenance ID exists', 'IDENTITY_CONFLICT')
-                        c.require(value['subject_version_ref'] == result_id, 'provenance subject')
                         value = {**value, 'recorded_at': now}
                     self._converge(objects, identity, object_kind, value)
                     additions[identity] = (object_kind, value)

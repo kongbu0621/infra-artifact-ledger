@@ -377,11 +377,15 @@ def validate_request(request):
     elif request["operation_kind"] == "append_version":
         _object(body, ("version", "content_roots", "blobs", "manifests", "provenance_links"), location="body")
         validate_record("version", body["version"], new=True)
+        owned = {body["version"]["version_id"]}
         for kind in ("content_root", "blob", "manifest", "provenance_link"):
-            collection, _ = KINDS[kind]
+            collection, id_field = KINDS[kind]
             _array(body[collection], "body." + collection)
             for record in body[collection]:
                 validate_record(kind, record, new=kind == "provenance_link")
+                if record[id_field] in owned:
+                    _fail("body." + collection, "duplicate owned ID in append", "IDENTITY_CONFLICT")
+                owned.add(record[id_field])
                 if kind == "provenance_link" and record["subject_version_ref"] != body["version"]["version_id"]:
                     _fail("body.provenance_links", "new provenance must belong to the new version", "INTEGRITY_FAILURE")
     else:

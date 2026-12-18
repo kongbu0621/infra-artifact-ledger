@@ -161,6 +161,47 @@ class WriteSQLiteErrorTests(unittest.TestCase):
                         if real.in_transaction:
                             real.execute('ROLLBACK')
 
+    def test_second_open_preserves_other_handles_process_locks(self):
+        # In-process SQLite bookkeeping can still say BUSY after the OS lock
+        # has gone. Only an independent process can distinguish the two.
+        program = """import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=0)
+try:
+    db.execute(sys.argv[2])
+except sqlite3.OperationalError as error:
+    print(error.sqlite_errorname)
+else:
+    db.execute('ROLLBACK')
+    print('released')
+finally:
+    db.close()
+"""
+        def probe(statement):
+            child = subprocess.run([sys.executable, '-IB', '-c', program,
+                                    str(self.path), statement], capture_output=True,
+                                   text=True, timeout=10, check=True)
+            self.assertEqual(child.stderr, '')
+            return child.stdout.strip()
+
+        owner, attribute = connection_slot(self.ledger)
+        db = getattr(owner, attribute)
+        for begin, competing in (('BEGIN', 'BEGIN EXCLUSIVE'),
+                                 ('BEGIN IMMEDIATE', 'BEGIN IMMEDIATE')):
+            with self.subTest(begin=begin):
+                db.execute(begin)
+                try:
+                    db.execute('SELECT count(*) FROM sqlite_master').fetchone()
+                    self.assertEqual(probe(competing), 'SQLITE_BUSY')
+                    with open_ledger(self.path) as second:
+                        self.assertEqual(second.verify()['counts']['idempotency_records'], 3)
+                        self.assertEqual(probe(competing), 'SQLITE_BUSY')
+                    self.assertTrue(db.in_transaction)
+                    self.assertEqual(probe(competing), 'SQLITE_BUSY')
+                finally:
+                    db.execute('ROLLBACK')
+                self.assertEqual(probe(competing), 'released')
+        self.assert_preserved()
+
     def test_short_reader_at_commit_does_not_force_a_rollback(self):
         owner, attribute = connection_slot(self.ledger)
         writer = getattr(owner, attribute)

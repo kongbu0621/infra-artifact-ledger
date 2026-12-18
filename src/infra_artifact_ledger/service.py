@@ -481,14 +481,15 @@ class Ledger:
             refs = {record["blob_ref"] for record in incoming["blobs"]}
         if not supplied.keys() <= refs:
             raise _RejectedReplayInput("INVALID_INPUT", "Payload references are outside the replayed content closure.")
-        for ref in refs:
+        # Reject bad retransmissions before checking stored bytes, regardless of set order.
+        for ref, data in supplied.items():
             record = self._record("blob", ref)
-            if ref in supplied:
-                try:
-                    check_payload(record, supplied[ref])
-                except LedgerError as error:
-                    raise _RejectedReplayInput(error.code, error.message, details=error.details) from error
-            self._blob(record)
+            try:
+                check_payload(record, data)
+            except LedgerError as error:
+                raise _RejectedReplayInput(error.code, error.message, details=error.details) from error
+        for ref in refs:
+            self._blob(self._record("blob", ref))
 
     def _create(self, request, current, timestamp):
         record = {**request["body"]["artifact"], "recorded_at": timestamp}
@@ -541,17 +542,16 @@ class Ledger:
             raise LedgerError("INVALID_INPUT", "Append includes content outside the new Version closure.")
         if sum(all_records[ref][1]["byte_length"] for ref in refs) > MAX_PAYLOAD:
             raise LedgerError("RESOURCE_LIMIT", "Version content closure exceeds 256 MiB.")
-        new_payloads = {}
+        missing = min((ref for ref in refs if ref not in existing and ref not in supplied), default=None)
+        if missing is not None:
+            raise LedgerError("INVALID_INPUT", "Every new Blob requires its immutable payload bytes.",
+                              details={"blob_ref": missing})
+        for ref, data in supplied.items():
+            check_payload(all_records[ref][1], data)
         for ref in refs:
-            record = all_records[ref][1]
-            if ref in supplied:
-                check_payload(record, supplied[ref])
             if ref in existing:
-                self._blob(record)
-            elif ref in supplied:
-                new_payloads[ref] = supplied[ref]
-            else:
-                raise LedgerError("INVALID_INPUT", "Every new Blob requires its immutable payload bytes.", details={"blob_ref": ref})
+                self._blob(all_records[ref][1])
+        new_payloads = {ref: data for ref, data in supplied.items() if ref not in existing}
         return accepted, new_payloads, [], version["version_id"]
 
     @staticmethod

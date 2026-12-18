@@ -336,13 +336,13 @@ class Ledger:
                 c.require(frozen.keys() <= blob_ids, 'extra payload')
                 c.bounded(sum(combined[identity][1]['byte_length'] for identity in blob_ids),
                           c.PAYLOAD, 'version closure bytes')
+                c.require(all(identity in objects or identity in frozen for identity in blob_ids),
+                          'new blob bytes missing')
+                for identity, raw in frozen.items():
+                    c.check_bytes(combined[identity][1], raw)
                 for identity in blob_ids:
                     if identity in objects:
                         self._blob(identity)
-                    else:
-                        c.require(identity in frozen, 'new blob bytes missing', 'INTEGRITY_FAILURE')
-                    if identity in frozen:
-                        c.check_bytes(combined[identity][1], frozen[identity])
             else:
                 result_id = body['import_receipt_id']
                 c.require(result_id not in objects and result_id not in incoming,

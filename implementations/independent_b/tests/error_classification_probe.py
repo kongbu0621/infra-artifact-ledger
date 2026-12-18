@@ -194,6 +194,7 @@ def cases():
     for field in ('package', 'descriptor'):
         add('missing-argument-'+field, 'import', 'INVALID_INPUT', lambda v, field=field: v['kwargs'].pop(field))
     add('missing-argument-payloads', 'append', 'INVALID_INPUT', lambda v: v['kwargs'].pop('payloads'))
+    add('missing-new-blob', 'append', 'INVALID_INPUT', lambda v: v['kwargs']['payloads'].clear())
     for field, kind in (('request', 'create'), ('package', 'import'), ('descriptor', 'import'),
                         ('payload-map', 'append'), ('blob', 'append')):
         add('missing-file-'+field, kind, 'IO_ERROR', lambda v, field=field: v.update(missing_file=field), ('cli',))

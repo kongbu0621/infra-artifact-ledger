@@ -163,6 +163,47 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assert_error("INTEGRITY_FAILURE", lambda: self.ledger.execute(encode(request), payloads={"blob:quarterly-v1": b"wrong"}))
         self.assertEqual(self.ledger.read_blob("blob:quarterly-v1"), b"first")
 
+    def test_missing_new_payload_precedes_checking_reused_manifest_bytes(self):
+        self.append("v1", b"same")
+        request = self.manifest_request(["blob:quarterly-v1", "blob:quarterly-v2"])
+        new, payloads = append("v2", b"same")
+        request["body"]["blobs"] = new["body"]["blobs"]
+        raw = encode(request)
+        before = self.ledger.export_bundle()
+        with patch.object(self.ledger, "_blob", wraps=self.ledger._blob) as read:
+            self.assert_error("INVALID_INPUT", lambda: self.ledger.execute(raw, payloads={}))
+            read.assert_not_called()
+        self.assertEqual(self.ledger.export_bundle(), before)
+        self.assertFalse(self.ledger.execute(raw, payloads=payloads)["replayed"])
+
+    def test_replay_validates_all_retransmissions_before_reading_stored_manifest_bytes(self):
+        self.append("v1", b"same")
+        self.append("v2", b"same")
+        refs = ("blob:quarterly-v1", "blob:quarterly-v2")
+        request = self.manifest_request(refs)
+        raw = encode(request)
+        saved = self.ledger.execute(raw, payloads={})
+        identity = (SCOPE, "append_version", request["idempotency_key"])
+        original = self.ledger.get_operation(*identity)
+
+        # Reverse the faults so either iteration order exposes interleaved checks.
+        for damaged, retransmitted in (refs, refs[::-1]):
+            with self.subTest(damaged=damaged):
+                self.ledger._store.execute("UPDATE payloads SET data=? WHERE blob_ref=?",
+                                           (b"lost", damaged))
+                bad = {retransmitted: b"oops"}
+                self.assert_error("INTEGRITY_FAILURE", lambda: self.ledger.execute(raw, payloads=bad))
+                self.assertFalse(self.ledger._store.connection.in_transaction)
+                self.assertEqual(self.ledger.get_operation(*identity), original)
+                error = self.assert_error("INTEGRITY_FAILURE", lambda: self.ledger.execute(
+                    raw, payloads={retransmitted: b"same"}), "committed")
+                self.assertEqual(error.details["result_ref"], saved["result_ref"])
+                self.assertEqual(error.details["blob_ref"], damaged)
+                self.assertEqual(self.ledger.read_blob(retransmitted), b"same")
+            self.ledger._store.execute("UPDATE payloads SET data=? WHERE blob_ref=?",
+                                       (b"same", damaged))
+        self.assertEqual(self.ledger.execute(raw, payloads={}), dict(saved, replayed=True))
+
     def test_replay_detects_schema_valid_result_metadata_changed_after_commit(self):
         artifact = self.ledger.get_record("artifact", ARTIFACT)
         artifact["namespace_ref"] = "changed:namespace"

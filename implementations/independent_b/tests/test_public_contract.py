@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from infra_artifact_ledger import LedgerError, initialize, open as open_ledger
 
@@ -125,8 +126,13 @@ class ContractTests(unittest.TestCase):
     def test_new_empty_blob_requires_explicit_bytes(self):
         self.ledger.execute(wire(create()))
         raw = wire(append(raw=b''))
-        self.assert_error('INTEGRITY_FAILURE', lambda: self.ledger.execute(raw, payloads={}), 'not_committed')
-        self.ledger.execute(raw, payloads={'blob:one': b''})
+        self.assert_error('INVALID_INPUT', lambda: self.ledger.execute(raw, payloads={}), 'not_committed')
+        self.assert_error('INTEGRITY_FAILURE', lambda: self.ledger.execute(
+            raw, payloads={'blob:one': b'x'}), 'not_committed')
+        self.assertEqual(self.ledger.verify()['counts']['versions'], 0)
+        saved = self.ledger.execute(raw, payloads={'blob:one': b''})
+        self.assertFalse(saved['replayed'])
+        self.assertEqual(self.ledger.execute(raw, payloads={}), dict(saved, replayed=True))
         self.assertEqual(self.ledger.read_blob('blob:one'), b'')
 
     def test_invalid_argument_combinations(self):
@@ -161,6 +167,21 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.ledger.get_record('manifest', 'manifest:one')['entries'], entries)
         self.assertEqual(self.ledger.verify()['verified_blob_count'], 2)
         self.assertFalse((self.root.parent / 'not-a-path').exists())
+
+    def test_new_manifest_checks_required_input_before_reused_bytes(self):
+        self.seed()
+        value = append('version:two', 'blob:two', 'root:two', raw=b'', key='second')
+        entries = [dict(entry_key=k, blob_ref='blob:' + k) for k in ('one', 'two')]
+        value['body'].update(
+            content_roots=[dict(content_root_ref='root:two', kind='manifest', manifest_ref='manifest:two')],
+            manifests=[dict(manifest_ref='manifest:two', entries=entries, digest=sha(wire(dict(entries=entries))))])
+        raw = wire(value)
+        before = self.ledger.export_bundle()
+        with patch.object(self.ledger, '_blob', wraps=self.ledger._blob) as read:
+            self.assert_error('INVALID_INPUT', lambda: self.ledger.execute(raw, payloads={}), 'not_committed')
+            read.assert_not_called()
+        self.assertEqual(self.ledger.export_bundle(), before)
+        self.assertFalse(self.ledger.execute(raw, payloads={'blob:two': b''})['replayed'])
 
     def test_reuse_empty_payload_map_and_explicit_merge(self):
         self.seed()

@@ -3,6 +3,7 @@ import builtins
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import tempfile
 import unittest
@@ -130,15 +131,24 @@ class NestedCleanupTests(unittest.TestCase):
                         before = path.read_bytes() if path.exists() else None
                         primary = primary_type('file operation') if primary_type else None
                         cleanup = cleanup_type('file close')
+                        if operation == 'open' and cleanup_type is OSError:
+                            cleanup = sqlite3.OperationalError('connection close')
                         captured = []
                         def wrap(real):
-                            method = 'fileno' if operation == 'init' else 'read'
+                            method = {'init': 'fileno', 'open': 'execute', 'publish': 'read'}[operation]
                             fault = FileFault(real, method, primary, cleanup)
                             captured.append(fault)
                             return fault
-                        real_fdopen = os.fdopen
-                        opener = patch.object(storage, 'open', side_effect=lambda *a, **kw: wrap(builtins.open(*a, **kw)), create=True) \
-                            if operation == 'init' else patch.object(storage.os, 'fdopen', side_effect=lambda *a, **kw: wrap(real_fdopen(*a, **kw)))
+                        # The header descriptor now lives in a child. Inject
+                        # the caller's read/close failures on its real SQLite
+                        # connection, the remaining owned handle on open.
+                        module, name, original = {
+                            'init': (storage, 'open', builtins.open),
+                            'open': (storage.sqlite3, 'connect', sqlite3.connect),
+                            'publish': (storage.os, 'fdopen', os.fdopen),
+                        }[operation]
+                        opener = patch.object(module, name, create=True,
+                                              side_effect=lambda *a, **kw: wrap(original(*a, **kw)))
                         try:
                             raise ValueError('already handled by caller')
                         except ValueError:
@@ -147,7 +157,11 @@ class NestedCleanupTests(unittest.TestCase):
                                     self.call(operation, path)
                         self.assertEqual(len(captured), 1)
                         self.assertEqual(captured[0].closes, 1)
-                        self.assertTrue(captured[0].real.closed)
+                        if operation == 'open':
+                            with self.assertRaises(sqlite3.ProgrammingError):
+                                captured[0].real.execute('SELECT 1')
+                        else:
+                            self.assertTrue(captured[0].real.closed)
                         self.assert_failure(caught.exception, primary or cleanup, operation, False)
                         if primary is not None:
                             self.assertTrue(getattr(primary, '__notes__', []))

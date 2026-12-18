@@ -244,6 +244,30 @@ CLI 接入应按以下顺序处理结果：
 
 `get_operation` 未找到不证明仍在运行或恢复中的旧调用永远不会提交。判定旧调用未提交前，须确认其已停止、连接已恢复并核对提交状态；整个核对过程保留原请求身份。若原成功内容后来损坏，错误可为 `commit_state=committed`，不能据此否认原成功。
 
+A、B 的 SQLite 连接均设置 5 秒的锁等待时间，短暂读锁释放后可在原事务内继续提交。这个设置不保证每次都等待满 5 秒，也不限制整次调用的总耗时。写入遇到锁冲突时，按实际返回的 `commit_state` 处理，只有确认本次未提交才能按 `BUSY/not_committed` 处理。
+
+按原三元组查不到时，A、B 会在同一读事务内逐条核对成功操作记录及其索引。索引与记录不符时，查询返回 `INTEGRITY_FAILURE/not_applicable`，须保留现场核查。核对耗时随操作记录数增加，不读取正文。SQLite 中断本次读取时，查询返回 `IO_ERROR/not_applicable`，应保留原请求并在恢复读取后重新核对。若记录和索引一起丢失，单靠该库的查询无法还原原提交事实，仍需比对独立保存的回执或备份。
+
+如果成功记录仍在，但结果引用已失效、指向错误类型或所需的内容根缺失，查询操作或相关历史会报告 `INTEGRITY_FAILURE/not_applicable`。保留原请求和现场，先核对元数据。若只有正文的字节损坏，仍能查询历史提交，读取正文时会报告完整性错误。
+
+查询制品历史时，两套实现都会先核对同一快照中的元数据，再判断制品是否存在。制品记录丢失但仍有指向它的版本或成功回执、索引文本损坏、单个版本引用的不同 Blob 声明总量超过 256 MiB，均属于已存数据的完整性错误。正常缺失仍返回 `NOT_FOUND`。历史查询未命中也有全库元数据核对的开销。
+
+有些缺失只能从原请求发现。例如，来源关系整条丢失后，其余记录的引用可能仍能全部解析。原追加请求或原导入包中若包含该关系，重放会返回 `INTEGRITY_FAILURE/committed`，保留原结果身份。核对时请保留原请求、原包及描述文件，勿用当前导出替换原包。
+
+首次追加版本时，清单里每个新 Blob 都要提供字节。漏传时返回 `INVALID_INPUT/not_committed`，不进入已有内容的字节核验。
+
+追加版本被拒绝时，先确认出错的是哪一层。下表每行只改变一个条件，均为 `not_committed`。
+
+| 追加请求中的问题 | 返回码 | CLI 退出码 |
+|---|---|---|
+| 同一请求重复声明一条记录的 ID，或不同类型的记录占用同一 ID | `IDENTITY_CONFLICT` | 4 |
+| 传入本版未使用的内容根、清单或 Blob 记录，或在载荷映射中重复提供同一 BlobRef | `INVALID_INPUT` | 2 |
+| 本版引用的内容不存在，或来源关系的主体没有指向本次新版本 | `INTEGRITY_FAILURE` | 5 |
+
+清单内不同的条目键可以引用同一 Blob。不要为每次引用重复声明 Blob 记录或重复交付字节。
+
+重放引用多个已有 Blob 的版本时，先核对这次重传的所有字节，再逐个核验库内内容。例如，清单引用甲、乙两项，库内甲已损坏，本次重传的乙也有误。此时返回 `INTEGRITY_FAILURE/not_committed`，原提交记录仍保留。用正确的原输入重放时，库内甲的损坏会触发 `INTEGRITY_FAILURE/committed` 并保留原 `result_ref`。两次都不会修补旧内容或增加版本。
+
 成功查询也有边界。get_record/get_history/get_operation 返回 metadata，查询成功不代表关联 bytes 当前完整。先匹配原幂等身份与请求指纹。取用内容时按原引用调用 read_blob，检查整库时用 verify。若本次 append 仅引用既有内容根，指纹不会展开所引用的记录。恢复时还须按[第 8 节](#外部大文件与清单的恢复边界)核对这些记录及外部对象。提交后仅 Blob bytes 损坏时，原成功操作仍可能查到，内容校验应失败。
 
 ## 7. 数据交换、本地与云上边界
@@ -283,7 +307,7 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 
 恢复时分两步核验，分别记录结果。
 
-1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L145-L150) 逐项查下表中的记录，与恢复前独立保存的依据比对。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L186-L189) 读取业务清单，核对原始字节摘要后再解析。依据缺失或任一项不符时，先停止并核对来源，不能用待验副本补出预期值。
+1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L145-L150) 逐项查下表中的记录，与恢复前独立保存的依据比对。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L195-L198) 读取业务清单，核对原始字节摘要后再解析。依据缺失或任一项不符时，先停止并核对来源，不能用待验副本补出预期值。
 2. 在原工作目录不可用的条件下，从独立备份恢复对应外部对象，先核对保管方、对象标识与不可变版本，再核对取回字节的长度和摘要。同路径替换成等长文件、对象丢失或读取被拒时，都不能报告外部文件恢复成功。清单可读与外部对象可取回应分别展示。
 
 | 查找步骤 | 与原始记录比对的内容 |
@@ -376,11 +400,11 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" -m unittest discover -s tests -p 
 | 对应键传入 `b"x"` | `INTEGRITY_FAILURE` | `INTEGRITY_FAILURE` |
 | 对应键传入 `b""` | `COMMITTED`，`replayed=false` | `COMMITTED`，`replayed=true` |
 
-[输入校验](../src/infra_artifact_ledger/service.py#L314-L346)可能在查历史操作前就拒绝本次调用。此时 `not_committed` 只描述这次尝试，原成功记录仍可查到。按[原操作](../src/infra_artifact_ledger/service.py#L163-L175)核对 `idempotency_record.request_fingerprint`，再比对写入回执的 `result_ref` 和 `recorded_at`，并读回空字节。[重放检查](../src/infra_artifact_ledger/service.py#L482-L491)会校验已存内容。响应丢失时仍应保存并重放完整原输入，不能假定首次写入已成功。
+[输入校验](../src/infra_artifact_ledger/service.py#L323-L355)可能在查历史操作前就拒绝本次调用。此时 `not_committed` 只描述这次尝试，原成功记录仍可查到。按[原操作](../src/infra_artifact_ledger/service.py#L163-L184)核对 `idempotency_record.request_fingerprint`，再比对写入回执的 `result_ref` 和 `recorded_at`，并读回空字节。[重放检查](../src/infra_artifact_ledger/service.py#L491-L501)会校验已存内容。响应丢失时仍应保存并重放完整原输入，不能假定首次写入已成功。
 
 **整库恢复和单文件限额应分别验证。** [快照容量用例](../tests/test_snapshot_resources.py#L318-L380)把 6 个 64 MiB 和 1 个单字节载荷分别写入多个版本。整库已验证载荷为 384 MiB + 1 byte。A1 整包导出返回 `RESOURCE_LIMIT`，同一库在 A2 的独立限额内可创建快照、恢复并逐项读回。此例为合成逻辑验证，文件系统分类由测试替身提供，未验证实际存储设备。单 Blob 仍受 64 MiB 限制。外部清单引用的文件仍由保管方单独恢复。
 
-**单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L512-L519)也生效。最后两例分别只改变内容或只改变声明长度，避免两个条件同时失败掩盖漏检。
+**单 Blob 边界复核。** 从源码根目录用项目解释器运行。先校验 Blob 记录，再校验实际字节及摘要。若声明长度和实际长度同时超限，只有[记录校验](../src/infra_artifact_ledger/validation.py#L315-L321)先报错，无法说明[载荷检查](../src/infra_artifact_ledger/validation.py#L516-L523)也生效。最后两例分别只改变内容或只改变声明长度，避免两个条件同时失败掩盖漏检。
 
 ```python
 import hashlib

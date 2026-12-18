@@ -124,6 +124,40 @@ class ReadIntegrityTests(unittest.TestCase):
             SCOPE, "create_artifact", "create-quarterly"
         ))
 
+    def test_identical_content_does_not_replace_a_version_or_create_read_receipts(self):
+        data = b"Main hall closed. Annex open."
+        for suffix, parents in (("v1", []), ("v2", ["version:quarterly-v1"])):
+            request, payloads = append(suffix, data, parents)
+            self.ledger.execute(encode(request), payloads=payloads)
+
+        before = self.ledger.verify()
+        self.assertEqual(before["counts"]["idempotency_records"], 3)
+        for suffix in ("v2", "v1"):
+            operation = self.ledger.get_operation(SCOPE, "append_version", "append-" + suffix)
+            version_id = "version:quarterly-" + suffix
+            self.assertEqual(operation["idempotency_record"]["result_ref"], version_id)
+            version = self.ledger.get_record("version", version_id)
+            self.assertEqual(operation["result"], version)
+            self.assertEqual(version["version_id"], version_id)
+            self.assertEqual(version["artifact_id"], ARTIFACT)
+            self.assertEqual(version["content_root_ref"], "root:quarterly-" + suffix)
+            root = self.ledger.get_record("content_root", version["content_root_ref"])
+            self.assertEqual(root["kind"], "blob")
+            self.assertEqual(root["blob_ref"], "blob:quarterly-" + suffix)
+            self.assertEqual(self.ledger.read_blob(root["blob_ref"]), data)
+        self.assert_error("INVALID_INPUT", lambda: self.ledger.get_operation(
+            SCOPE, "read_blob", "append-v1"
+        ))
+        self.assertEqual(self.ledger.verify(), before)
+
+        # The other Blob still matches the digest. Only the original reference is valid.
+        original = self.ledger.get_operation(SCOPE, "append_version", "append-v1")
+        self.ledger._store.execute("UPDATE payloads SET data=? WHERE blob_ref=?",
+                                   (b"?" * len(data), "blob:quarterly-v1"))
+        self.assertEqual(self.ledger.read_blob("blob:quarterly-v2"), data)
+        self.assert_error("INTEGRITY_FAILURE", lambda: self.ledger.read_blob("blob:quarterly-v1"))
+        self.assertEqual(self.ledger.get_operation(SCOPE, "append_version", "append-v1"), original)
+
     def test_metadata_queries_remain_available_when_only_payload_is_corrupt(self):
         request, payloads = append("v1", b"report")
         self.ledger.execute(encode(request), payloads=payloads)

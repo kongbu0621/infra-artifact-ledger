@@ -67,6 +67,24 @@ class Ledger:
                 raise
             BaseException.add_note(value, 'Ledger connection cleanup also failed.')
 
+    def _end_view(self, *, read_failed=False):
+        try:
+            self._db.execute('ROLLBACK')
+        except sqlite3.Error as error:
+            # Retry only release of our own, still-active read transaction.
+            # Never repeat a query or swallow the original SQLite failure.
+            code = getattr(error, 'sqlite_errorcode', 0) & 255
+            if code in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_ABORT, sqlite3.SQLITE_AUTH):
+                try:
+                    if self._db.in_transaction:
+                        self._db.execute('ROLLBACK')
+                except BaseException:
+                    BaseException.add_note(error, 'Read lock release failed; close the handle.')
+                else:
+                    if read_failed:
+                        return  # The primary error survives; cleanup is complete.
+            raise
+
     @contextmanager
     def _view(self):
         # BEGIN can take effect before an exception reaches the caller. Include
@@ -79,12 +97,12 @@ class Ledger:
         except BaseException as error:
             try:
                 if started:
-                    self._db.execute('ROLLBACK')
+                    self._end_view(read_failed=True)
             except BaseException:
                 BaseException.add_note(error, 'Read cleanup also failed; close the handle before continuing.')
             raise
         else:
-            self._db.execute('ROLLBACK')
+            self._end_view()
 
     def _objects(self):
         objects = {}
@@ -98,18 +116,19 @@ class Ledger:
                 raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored object: ' + str(identity)) from exc
         return objects
 
-    def _operations(self):
-        operations = {}
+    def _operation_rows(self):
         for scope, kind, key, document in self._db.execute('SELECT scope, kind, request_key, document FROM b_operations'):
             try:
                 value = c.parse(document)
                 c.operation(value)
                 triple = c.operation_identity(value)
                 c.require(triple == (scope, kind, key), 'stored operation identity', 'INTEGRITY_FAILURE')
-                operations[triple] = value
             except c.LedgerError as exc:
                 raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored operation') from exc
-        return operations
+            yield triple, value
+
+    def _operations(self):
+        return dict(self._operation_rows())
 
     def _record(self, kind, identity):
         c.require(type(kind) is str and kind in c.KINDS, 'record kind')
@@ -137,11 +156,27 @@ class Ledger:
     def get_record(self, kind, id):
         return c.success_data(self._record(kind, id))
 
+    def _checked_metadata(self):
+        # A successful operation must resolve to an intact metadata graph.
+        # Payload damage is checked separately and cannot erase a receipt.
+        objects, operations = self._objects(), self._operations()
+        try:
+            c.graph(objects, operations)
+        except c.LedgerError as exc:
+            # Limits on an incoming package are input errors. An impossible
+            # closure already in this database is damaged metadata.
+            if exc.code != 'RESOURCE_LIMIT':
+                raise
+            raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored content size') from exc
+        return objects, operations
+
     @_read
     def get_history(self, artifact_id):
-        artifact = self._record('artifact', artifact_id)
-        objects = self._objects()
-        return c.success_data(_history(objects, artifact_id, artifact))
+        c.stable(artifact_id)
+        objects, _ = self._checked_metadata()
+        artifact = objects.get(artifact_id)
+        c.require(artifact is not None and artifact[0] == 'artifact', 'record not found', 'NOT_FOUND')
+        return c.success_data(_history(objects, artifact_id, artifact[1]))
 
     def _operation(self, triple):
         row = self._db.execute('SELECT document FROM b_operations WHERE scope=? AND kind=? AND request_key=?', triple).fetchone()
@@ -158,9 +193,15 @@ class Ledger:
     @_read
     def get_operation(self, scope, kind, key):
         query = dict(idempotency_scope_ref=scope, operation_kind=kind, idempotency_key=key)
-        op = self._operation(c.operation_identity(query))
-        c.require(op is not None, 'operation not found', 'NOT_FOUND')
-        return c.success_data(dict(idempotency_record=op, result=self._record(c.RESULT[kind], op['result_ref'])))
+        triple = c.operation_identity(query)
+        op = self._operation(triple)
+        if op is None:
+            # A missing index entry is not proof that the receipt is absent.
+            for stored, _ in self._operation_rows():
+                c.require(stored != triple, 'operation lookup missed a receipt', 'INTEGRITY_FAILURE')
+            raise c.LedgerError('NOT_FOUND', 'operation not found')
+        objects, _ = self._checked_metadata()
+        return c.success_data(dict(idempotency_record=op, result=objects[op['result_ref']][1]))
 
     @_read
     def read_blob(self, blob_ref):
@@ -183,7 +224,16 @@ class Ledger:
             note('metadata', exc.message)
         # Always visit every stored blob, including after the report fills up.
         verified_count = verified_bytes = 0
-        for identity, in self._db.execute("SELECT owned_id FROM b_objects WHERE kind='blob'"):
+        # Decode each index inside the reporting boundary. An invalid TEXT
+        # value must not abort cursor iteration and hide the next bad Blob.
+        for kind, key in self._db.execute(
+                "SELECT typeof(owned_id), CAST(owned_id AS BLOB) FROM b_objects WHERE kind='blob'"):
+            try:
+                c.require(kind == 'text', 'invalid blob ID type', 'INTEGRITY_FAILURE')
+                identity = storage.decode_text(key)
+            except c.LedgerError as exc:
+                note('blob', exc.message)
+                continue
             try:
                 raw = self._blob(identity)
                 verified_count += 1
@@ -249,9 +299,12 @@ class Ledger:
                     c.require(type(body[collection]) is list, collection)
                     for item in body[collection]:
                         c.record(object_kind, item, new=object_kind == 'provenance_link')
-                        c.require(item[id_key] not in incoming, 'duplicate append ID', 'IDENTITY_CONFLICT')
+                        c.require(item[id_key] not in incoming and item[id_key] != body['version']['version_id'],
+                                  'duplicate append ID', 'IDENTITY_CONFLICT')
+                        if object_kind == 'provenance_link':
+                            c.require(item['subject_version_ref'] == body['version']['version_id'],
+                                      'provenance subject', 'INTEGRITY_FAILURE')
                         incoming[item[id_key]] = (object_kind, item)
-                c.require(body['version']['version_id'] not in incoming, 'version ID collision', 'IDENTITY_CONFLICT')
                 for identity, raw in frozen.items():
                     if identity in incoming:
                         c.require(incoming[identity][0] == 'blob', 'payload identity type')
@@ -280,8 +333,7 @@ class Ledger:
                 # Establish the known commit before checking retained metadata.
                 # Damage to other records cannot turn it into an uncommitted write.
                 replaying = True
-            objects, operations = self._objects(), self._operations()
-            c.graph(objects, operations)
+            objects, operations = self._checked_metadata()
             if replaying:
                 _check_replay_records(original, body, incoming, incoming_ops, objects, operations)
                 # A successful receipt replays before complete-history comparison:
@@ -325,7 +377,6 @@ class Ledger:
                 for identity, (object_kind, value) in incoming.items():
                     if object_kind == 'provenance_link':
                         c.require(identity not in objects, 'provenance ID exists', 'IDENTITY_CONFLICT')
-                        c.require(value['subject_version_ref'] == result_id, 'provenance subject')
                         value = {**value, 'recorded_at': now}
                     self._converge(objects, identity, object_kind, value)
                     additions[identity] = (object_kind, value)
@@ -336,13 +387,13 @@ class Ledger:
                 c.require(frozen.keys() <= blob_ids, 'extra payload')
                 c.bounded(sum(combined[identity][1]['byte_length'] for identity in blob_ids),
                           c.PAYLOAD, 'version closure bytes')
+                c.require(all(identity in objects or identity in frozen for identity in blob_ids),
+                          'new blob bytes missing')
+                for identity, raw in frozen.items():
+                    c.check_bytes(combined[identity][1], raw)
                 for identity in blob_ids:
                     if identity in objects:
                         self._blob(identity)
-                    else:
-                        c.require(identity in frozen, 'new blob bytes missing', 'INTEGRITY_FAILURE')
-                    if identity in frozen:
-                        c.check_bytes(combined[identity][1], frozen[identity])
             else:
                 result_id = body['import_receipt_id']
                 c.require(result_id not in objects and result_id not in incoming,

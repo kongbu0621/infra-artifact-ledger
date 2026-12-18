@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
-from urllib.parse import quote
 from . import contract as c
 
 APPLICATION_ID = 0x414C4231  # ALB1; private storage identity, never portable.
@@ -30,26 +31,69 @@ INSERT INTO b_format VALUES ('independent-b-v1');
 
 def path_value(path):
     try:
-        result = Path(path).absolute()
-        c.require('\x00' not in str(result), 'NUL in path')
-        return result
+        value = os.fspath(path)
+        c.require(isinstance(value, str) and value and '\x00' not in value, 'invalid path')
+        os.fsencode(value)
+        return Path(value).absolute()
     except (TypeError, ValueError) as exc:
         raise c.LedgerError('INVALID_INPUT', 'invalid database path') from exc
 
 
-def connect(path):
-    # Inspect the fixed header before SQLite can recover a foreign hot journal.
-    # A clean-file application_id check after connecting would be too late.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with _closing(os.fdopen(fd, 'rb')) as source:
-        header = source.read(100)
-    c.require(len(header) == 100 and header[:16] == b'SQLite format 3\x00'
+def decode_text(raw):
+    # The default adapter reports malformed SQLite TEXT as an uncoded
+    # OperationalError, which is indistinguishable from a failed connection.
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored UTF-8 text') from exc
+
+
+def _require_same_file(path, expected):
+    try:
+        current = path.lstat()
+    except OSError as exc:
+        raise OSError('database binding unavailable') from exc
+    if not os.path.samestat(expected, current):
+        raise OSError('database path was replaced')
+
+
+def _check_header(path):
+    # SQLite could recover a foreign hot journal even on the first PRAGMA.
+    # Closing a raw descriptor here would drop this process's POSIX locks
+    # on the file, including locks held by another live SQLite connection.
+    info = path.lstat()
+    c.require(stat.S_ISREG(info.st_mode), 'database must be a regular file')
+    c.require(info.st_size >= 100, 'short database header', 'UNSUPPORTED_VERSION')
+    if not sys.executable:
+        raise OSError('no interpreter for database header inspection')
+    try:
+        result = subprocess.run(
+            [sys.executable, '-ISB', Path(__file__).with_name('_header.py'),
+             path, str(info.st_dev), str(info.st_ino)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError('database header inspection failed') from exc
+    header = result.stdout
+    _require_same_file(path, info)
+    if len(header) != 100:
+        raise OSError('incomplete database header inspection')
+    c.require(header[:16] == b'SQLite format 3\x00'
               and int.from_bytes(header[68:72], 'big') == APPLICATION_ID
               and int.from_bytes(header[60:64], 'big') == 1,
               'not an independent B database; use portable import', 'UNSUPPORTED_VERSION')
-    db = sqlite3.connect('file:' + quote(str(path), safe='/') + '?mode=rw',
-                         uri=True, isolation_level=None, timeout=0)
+    return info
+
+
+def connect(path):
+    info = _check_header(path)
+    # A competing writer briefly takes a shared lock before it can reserve
+    # the database. Give COMMIT time to outlast that lock without replaying.
+    db = sqlite3.connect(path.as_uri() + '?mode=rw',
+                         uri=True, isolation_level=None, timeout=5.0)
     try:
+        db.text_factory = decode_text
+        _require_same_file(path, info)
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA trusted_schema=OFF')
         c.require(db.execute('PRAGMA application_id').fetchone()[0] == APPLICATION_ID
@@ -57,6 +101,7 @@ def connect(path):
                   'not an independent B database; use portable import', 'UNSUPPORTED_VERSION')
         c.require(db.execute('SELECT name FROM b_format').fetchall() == [('independent-b-v1',)],
                   'B format marker', 'UNSUPPORTED_VERSION')
+        _require_same_file(path, info)
         return db
     except BaseException as exc:
         _close_after_failure(db, exc)
@@ -97,15 +142,25 @@ def sync_directory(path):
         os.close(fd)
 
 
+def _require_unused(path):
+    # Dangling symlinks reserve a name too. Inspection failures other than a
+    # missing entry must not be mistaken for permission to publish there.
+    for suffix in ('', '-journal', '-wal', '-shm'):
+        try:
+            os.lstat(str(path) + suffix)
+        except FileNotFoundError:
+            continue
+        raise c.LedgerError('IDENTITY_CONFLICT', 'database or recovery file exists')
+
+
 def initialize_connection(path):
     path = path_value(path)
-    for candidate in (path, *(Path(str(path) + tail) for tail in ('-journal', '-wal', '-shm'))):
-        c.require(not os.path.lexists(candidate), 'database target exists', 'IDENTITY_CONFLICT')
     stage = None
     published = False
     opened = None
     primary = None
     try:
+        _require_unused(path)
         fd, stage = tempfile.mkstemp(prefix='.ledger-b-', dir=path.parent)
         os.close(fd)
         db = sqlite3.connect(stage, isolation_level=None)
@@ -120,12 +175,15 @@ def initialize_connection(path):
             db.close()
         with _closing(open(stage, 'rb')) as source:
             os.fsync(source.fileno())
-        # Hard-link publication is exclusive, including dangling symlinks.
+            built = os.fstat(source.fileno())
+        # Recheck after the build. A journal created *after* publication
+        # may belong to a legitimate writer on the new database.
+        _require_unused(path)
         os.link(stage, path)
         published = True
         sync_directory(path.parent)
+        _require_same_file(path, built)
         opened = connect(path)
-        return opened
     except FileExistsError as exc:
         primary = c.LedgerError('IDENTITY_CONFLICT', 'database target exists')
         raise primary from exc
@@ -145,13 +203,22 @@ def initialize_connection(path):
                 if opened is not None:
                     _close_after_failure(opened, exc)
                 raise
+    # The published name must still designate the file we built, including
+    # after a concurrent rename during reopen or staging-link removal.
+    try:
+        _require_same_file(path, built)
+    except BaseException as exc:
+        _close_after_failure(opened, exc)
+        if isinstance(exc, OSError):
+            raise c.LedgerError('IO_ERROR', 'published database changed',
+                                details={'target_published': True}) from exc
+        raise
+    return opened
 
 
 def open_connection(path):
     path = path_value(path)
     try:
-        info = path.lstat()
-        c.require(stat.S_ISREG(info.st_mode), 'database must be a regular file')
         return connect(path)
     except FileNotFoundError as exc:
         raise c.LedgerError('NOT_FOUND', 'database does not exist') from exc
@@ -168,9 +235,10 @@ def read_error_code(exc):
     if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
         return 'BUSY'
     # Python rejects closed or foreign-thread handles without a SQLite code.
-    # Those connection errors do not establish stored-data corruption.
+    # A cancelled read or denied connection also says nothing about integrity.
     if code in (0, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN,
-                sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM):
+                sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM, sqlite3.SQLITE_AUTH,
+                sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_ABORT):
         return 'IO_ERROR'
     return 'INTEGRITY_FAILURE'
 

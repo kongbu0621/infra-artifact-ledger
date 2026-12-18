@@ -334,9 +334,12 @@ def graph(objects, operations):
             target(ref, value['kind'])
             used.add(ref)
         elif kind == 'manifest':
-            for entry in value['entries']:
-                target(entry['blob_ref'], 'blob')
-                used.add(entry['blob_ref'])
+            # Each manifest is one complete version closure. Repeated entries
+            # share bytes only when they reference the same Blob identity.
+            refs = {entry['blob_ref'] for entry in value['entries']}
+            bounded(sum(target(ref, 'blob')['byte_length'] for ref in refs),
+                    PAYLOAD, 'version closure bytes')
+            used.update(refs)
         elif kind == 'provenance_link':
             target(value['subject_version_ref'], 'version')
             if value['object']['kind'] == 'artifact_version':

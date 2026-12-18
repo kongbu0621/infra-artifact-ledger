@@ -1,11 +1,14 @@
 """B opens/initializes/publishes without losing primary failures or handles."""
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from infra_artifact_ledger import LedgerError, initialize, open as open_ledger, storage
+from test_public_contract import create, wire
 
 
 class BuildFault:
@@ -39,6 +42,154 @@ class StorageCleanupTests(unittest.TestCase):
             seen.add(id(error))
             error = error.__cause__
         self.assertIs(error, original)
+
+    def test_database_paths_preserve_host_bytes_and_reject_invalid_names(self):
+        for invalid in ('', str(self.root / 'bad\x00name'), str(self.root / 'bad\ud800')):
+            for action in (initialize, open_ledger):
+                with self.subTest(action=action.__name__, path=invalid):
+                    with self.assertRaises(LedgerError) as caught:
+                        action(invalid).close()
+                    self.assertEqual(caught.exception.code, 'INVALID_INPUT')
+        self.assertEqual(list(self.root.iterdir()), [])
+        name = os.fsdecode(b'report-\xff?#%20.sqlite')
+        path = self.root / name
+        with initialize(path) as ledger:
+            result = ledger.execute(wire(create()))
+        with open_ledger(path) as ledger:
+            self.assertEqual(ledger.execute(wire(create())), dict(result, replayed=True))
+        self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_sidecar_arriving_during_build_is_preserved(self):
+        # A real hot journal can be replayed (and removed) on the first
+        # SQLite read, even when it belongs to an unrelated database.
+        donor = self.root / 'donor'
+        with initialize(donor) as ledger:
+            ledger.execute(wire(create()))
+        db = sqlite3.connect(donor, isolation_level=None)
+        try:
+            db.execute('PRAGMA cache_size=1')
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('UPDATE b_objects SET document=zeroblob(100000)')
+            journal = (self.root / 'donor-journal').read_bytes()
+            self.assertEqual(journal[:8], bytes.fromhex('d9d505f920a163d7'))
+        finally:
+            db.close()
+
+        sync = os.fsync
+        for suffix in ('-journal', '-wal', '-shm'):
+            with self.subTest(suffix=suffix):
+                path = self.root / ('new' + suffix)
+                sidecar = Path(str(path) + suffix)
+                def arrive(fd):
+                    sync(fd)
+                    if not sidecar.exists():
+                        sidecar.write_bytes(journal)
+                with patch.object(os, 'fsync', side_effect=arrive):
+                    with self.assertRaises(LedgerError) as caught:
+                        initialize(path).close()
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ('IDENTITY_CONFLICT', 'not_applicable'))
+                self.assertEqual(sidecar.read_bytes(), journal)
+                self.assertFalse(path.exists())
+                self.assertFalse(list(self.root.glob('.ledger-b-*')))
+
+    def test_writer_after_publication_keeps_its_active_journal(self):
+        path = self.root / 'shared'
+        journal = self.root / 'shared-journal'
+        sync = storage.sync_directory
+        writers = []
+        def start_writer(directory):
+            sync(directory)
+            writer = sqlite3.connect(path, isolation_level=None)
+            writers.append(writer)
+            writer.execute('BEGIN IMMEDIATE')
+            writer.execute('UPDATE b_format SET name=name || "-pending"')
+            self.assertTrue(journal.is_file())
+        try:
+            with patch.object(storage, 'sync_directory', side_effect=start_writer):
+                with initialize(path) as reader:
+                    self.assertEqual(reader.verify()['counts']['artifacts'], 0)
+                    self.assertTrue(writers[0].in_transaction)
+                    self.assertTrue(journal.is_file())
+                    writers[0].execute('ROLLBACK')
+        finally:
+            for writer in writers:
+                writer.close()
+        self.assertFalse(journal.exists())
+        with open_ledger(path) as ledger:
+            self.assertFalse(ledger.execute(wire(create()))['replayed'])
+
+    def test_init_does_not_return_a_replacement_database(self):
+        for stage in ('sync_directory', 'connect', '_remove_stage'):
+            with self.subTest(stage=stage):
+                path = self.root / stage
+                other = self.root / 'existing'
+                with initialize(other) as ledger:
+                    ledger.execute(wire(create()))
+                expected = other.read_bytes()
+                original = getattr(storage, stage)
+                connections = []
+                def replace(*args):
+                    result = original(*args)
+                    if stage == 'connect':
+                        connections.append(result)
+                    other.replace(path)
+                    return result
+                with patch.object(storage, stage, side_effect=replace):
+                    with self.assertRaises(LedgerError) as caught:
+                        initialize(path).close()
+                self.assertEqual((caught.exception.code, caught.exception.details),
+                                 ('IO_ERROR', {'target_published': True}))
+                for db in connections:
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        db.execute('SELECT 1')
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertFalse(list(self.root.glob('.ledger-b-*')))
+
+    def test_header_inspection_failure_never_falls_back_to_sqlite(self):
+        path = self.root / 'original'
+        initialize(path).close()
+        expected = path.read_bytes()
+        for failure in (OSError('spawn'), subprocess.TimeoutExpired('header', 5),
+                        subprocess.CalledProcessError(1, 'header'), None):
+            with self.subTest(failure=failure):
+                with patch.object(subprocess, 'run', side_effect=failure,
+                                  return_value=subprocess.CompletedProcess([], 0, b'short')), \
+                     patch.object(storage.sqlite3, 'connect') as connect:
+                    with self.assertRaises(LedgerError) as caught:
+                        open_ledger(path).close()
+                self.assertEqual(caught.exception.code, 'IO_ERROR')
+                connect.assert_not_called()
+                self.assertEqual(path.read_bytes(), expected)
+        with open_ledger(path) as db:
+            self.assertEqual(db.verify()['counts']['artifacts'], 0)
+
+    def test_header_is_bound_to_the_original_file_before_and_after_read(self):
+        real_run = subprocess.run
+        for phase in ('before', 'after'):
+            with self.subTest(phase=phase):
+                path = self.root / phase
+                other = self.root / 'replacement'
+                initialize(path).close()
+                initialize(other).close()
+                expected = other.read_bytes()
+                def swap(*args, **kwargs):
+                    if phase == 'before':
+                        other.replace(path)
+                    result = real_run(*args, **kwargs)
+                    if phase == 'after':
+                        other.replace(path)
+                    return result
+                with patch.object(subprocess, 'run', side_effect=swap) as helper, \
+                     patch.object(storage.sqlite3, 'connect') as connect:
+                    with self.assertRaises(LedgerError) as caught:
+                        open_ledger(path).close()
+                helper.assert_called_once()
+                connect.assert_not_called()
+                self.assertEqual(caught.exception.code, 'IO_ERROR')
+                self.assertEqual(path.read_bytes(), expected)
+                if phase == 'before':
+                    self.assertIsInstance(caught.exception.__cause__.__cause__, subprocess.CalledProcessError)
 
     def test_open_primary_survives_close_interruption(self):
         path = self.root / 'existing.sqlite'

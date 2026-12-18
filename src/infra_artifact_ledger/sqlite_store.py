@@ -318,17 +318,7 @@ class SQLiteStore:
             raise LedgerError("INTEGRITY_FAILURE", "Persisted Blob is not binary data.", details={"blob_ref": blob_ref})
         return data
 
-    def metadata(self):
-        metadata = empty_metadata()
-        for identity, kind, raw in self.execute("SELECT id,kind,data FROM records ORDER BY id"):
-            checkpoint()
-            if kind not in KINDS:
-                raise LedgerError("INTEGRITY_FAILURE", "Stored record has an unknown kind.")
-            record = self._decode(raw)
-            if record.get(KINDS[kind][1]) != identity:
-                raise LedgerError("INTEGRITY_FAILURE", "Stored owned identity index differs from its immutable record.")
-            metadata[KINDS[kind][0]].append(record)
-        operations = []
+    def operation_records(self):
         for scope, kind, key, result_ref, raw in self.execute(
             "SELECT scope,kind,key,result_ref,data FROM operations"
         ):
@@ -339,9 +329,20 @@ class SQLiteStore:
                 record.get("idempotency_key"), record.get("result_ref")
             ):
                 raise LedgerError("INTEGRITY_FAILURE", "Stored operation index differs from its immutable record.")
-            operations.append(record)
+            yield record
+
+    def metadata(self):
+        metadata = empty_metadata()
+        for identity, kind, raw in self.execute("SELECT id,kind,data FROM records ORDER BY id"):
+            checkpoint()
+            if kind not in KINDS:
+                raise LedgerError("INTEGRITY_FAILURE", "Stored record has an unknown kind.")
+            record = self._decode(raw)
+            if record.get(KINDS[kind][1]) != identity:
+                raise LedgerError("INTEGRITY_FAILURE", "Stored owned identity index differs from its immutable record.")
+            metadata[KINDS[kind][0]].append(record)
         try:
-            metadata["idempotency_records"] = sorted(operations, key=lambda item: (
+            metadata["idempotency_records"] = sorted(self.operation_records(), key=lambda item: (
                 item["idempotency_scope_ref"], item["operation_kind"], item["idempotency_key"]))
         except (KeyError, TypeError) as error:
             raise LedgerError("INTEGRITY_FAILURE", "Stored operation metadata is invalid.") from error

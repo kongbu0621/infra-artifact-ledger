@@ -24,7 +24,7 @@ j = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(j)
 h, public, f, cross = j.h, j.public, j.f, j.cross
 EXITS = dict(INVALID_INPUT=2, UNSUPPORTED_VERSION=2, UNSUPPORTED_PROFILE=2,
-             INTEGRITY_FAILURE=5, IO_ERROR=1)
+             IDENTITY_CONFLICT=4, INTEGRITY_FAILURE=5, IO_ERROR=1)
 BLOB = b'a\x00\xffz'
 
 
@@ -41,6 +41,10 @@ def append():
 def fixture(kind):
     if kind == 'create':
         return dict(request=f.wire(f.create('artifact:new', 'new')), kwargs={})
+    if kind == 'linked-append':
+        value = cross.append('one', ['version:sentinel'], [('report', 'blob:one', BLOB)])
+        value['body']['version']['artifact_id'] = 'artifact:report'
+        return dict(request=f.wire(value), kwargs=dict(payloads={'blob:one': BLOB}))
     value = append()
     if kind == 'append':
         return dict(request=f.wire(value), kwargs=dict(payloads={'blob:one': BLOB}))
@@ -194,6 +198,28 @@ def cases():
     for field in ('package', 'descriptor'):
         add('missing-argument-'+field, 'import', 'INVALID_INPUT', lambda v, field=field: v['kwargs'].pop(field))
     add('missing-argument-payloads', 'append', 'INVALID_INPUT', lambda v: v['kwargs'].pop('payloads'))
+    add('missing-new-blob', 'append', 'INVALID_INPUT', lambda v: v['kwargs']['payloads'].clear())
+
+    def linked(name, code, change):
+        add(name, 'linked-append', code,
+            lambda v: edit(v, 'request', lambda obj: change(obj['body'])))
+
+    for field, id_key in (('content_roots', 'content_root_ref'), ('blobs', 'blob_ref'),
+                          ('manifests', 'manifest_ref'), ('provenance_links', 'provenance_id')):
+        linked('duplicate-' + field, 'IDENTITY_CONFLICT',
+               lambda body, field=field: body[field].append(body[field][0]))
+        if field != 'provenance_links':
+            linked('unrelated-' + field, 'INVALID_INPUT',
+                   lambda body, field=field, key=id_key:
+                       body[field].append({**body[field][0], key: 'unused:two'}))
+    linked('cross-kind-id', 'IDENTITY_CONFLICT',
+           lambda body: body['provenance_links'][0].update(provenance_id=body['version']['version_id']))
+    linked('previous-subject', 'INTEGRITY_FAILURE',
+           lambda body: body['provenance_links'][0].update(subject_version_ref='version:sentinel'))
+    linked('unresolved-subject', 'INTEGRITY_FAILURE',
+           lambda body: body['provenance_links'][0].update(subject_version_ref='version:missing'))
+    linked('unresolved-manifest', 'INTEGRITY_FAILURE',
+           lambda body: body['content_roots'][0].update(manifest_ref='manifest:missing'))
     for field, kind in (('request', 'create'), ('package', 'import'), ('descriptor', 'import'),
                         ('payload-map', 'append'), ('blob', 'append')):
         add('missing-file-'+field, kind, 'IO_ERROR', lambda v, field=field: v.update(missing_file=field), ('cli',))
@@ -271,7 +297,7 @@ def check(root, case, mode):
     with public.open(db) as ledger:
         if case['kind'] == 'create':
             expected = j.assert_created(ledger, before, request, response)
-        elif case['kind'] == 'append':
+        elif case['kind'] in ('append', 'linked-append'):
             expected = cross.assert_append_committed(ledger, before, request, response)
         else:
             incoming = json.loads(layer_bytes(original, 'metadata'))

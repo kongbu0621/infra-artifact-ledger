@@ -15,6 +15,8 @@
 
 实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署。图中阶段保留制图时点，Wiki 和语义组件的[源码候选及适用范围](docs/ARCHITECTURE_MAPS.md)见正文。
 
+图中“读写回执”的“读”指当次读取的返回值。Ledger 只为成功写入保存幂等记录。
+
 [![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](docs/diagrams/knowledge-repositories.svg)](https://github.com/kongbu0621/infra-artifact-ledger/raw/fcd07cb13c67fd1278c915a80ff8ce53c1079fbe/docs/diagrams/knowledge-repositories.png)
 
 [高清原图（点击放大）](https://github.com/kongbu0621/infra-artifact-ledger/raw/fcd07cb13c67fd1278c915a80ff8ce53c1079fbe/docs/diagrams/knowledge-repositories.png) · [详细协作说明](docs/ARCHITECTURE_MAPS.md#repositories) · [Mermaid 图源](docs/diagrams/knowledge-repositories.mmd)
@@ -33,7 +35,7 @@
 | Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
 | Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
 | Public | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 模型服务配置、调用身份、协议、用量、预算、取消及恢复；不接管业务质量和发布决定 |
-| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 准确内容、稳定身份、不可变版本、来源与读写回执；不决定知识是否生效 |
+| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存准确内容、稳定身份、不可变版本、来源和成功写入记录。知识是否生效由使用方决定 |
 
 经验库保存经验正文，Wiki 核心生成整理候选，K 管理正式运行知识生命周期，三者各有职责。具体业务语义由业务层定义，语义组件提供通用机制；P 与 Local Hand 按需使用，普通阅读与编辑不必经过它们。9 个仓库不意味着 9 个数据库：各组件通过明确接口操作所属记录，并引用准确内容版本。
 <!-- knowledge-collaboration:end -->
@@ -70,13 +72,18 @@ Ledger 负责保存成果与材料。Local Hand 已提供归档接入；P 已实
 | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | 已通过公共接口保存和读取知识材料；知识准入及使用记录归 K |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 通过宿主内容端口组合调用事实与准确输入/输出；两者记录分责，不假定跨存储原子提交 |
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 由宿主决定如何保存原材料、实际生成结果和稿件依据。Wiki 核心不直接读写 Ledger |
-| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划引用 Ledger 准确版本表达证据和依赖；定义含义和采用决定仍归业务层，接入待实现 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 宿主可将 Ledger 版本映射为证据引用，提供原件供核对。语义组件不直接读写 Ledger |
 
-这些使用方通过公共接口接入，各自保留自己的业务状态。其他应用也可独立使用 Ledger，无需安装 Local Hand、P 或 K；成果保存成功不代表生产验收通过或知识已经准入。
+应用可直接调用 Ledger 的公共接口，也可通过宿主适配。各使用方自行管理业务状态。其他应用也可独立使用 Ledger，无需安装 Local Hand、P 或 K；成果保存成功不代表生产验收通过或知识已经准入。
 
 Wiki 核心直接使用语义组件的轻量接口。这项依赖只发生在这两个包之间，本仓与它们的具体组合需要单独验收。应用负责材料权限、内容修订、术语含义和采用规则。组件分仓无需独立服务、重复数据库或共享可变业务状态。
 
-**查证时核对哪一版。** 同一段文字出现在两个版本中，即使字节相同，也要按调用方记录的原版本读取。Ledger 核对版本与内容，引用位置交给使用方复核。原件可读不能证明结论得到支持。写入回执丢失时先按原请求核对，不另写一份当作原件。
+### 查证时核对哪一版
+
+假设报告的 v1 和 v2 用不同的 Blob 保存完全相同的文字，研究稿引用 v1。即使 v2 仍能正常打开，也不能用它替代损坏的 v1。
+
+- **找原件。** 在原先绑定的 Ledger 中按版本 ID 取回记录，核对所属成果和[内容引用](docs/DATABASE_MAP.md#d2)，用 `read_blob` 读回整个 Blob 并校验长度和摘要。使用方再核对引文位置、原文和上下文，判断结论是否有依据。
+- **查提交。** 如果追加 v1 后丢了写入响应，用原 `scope`、`kind`、`key` 查询 `get_operation`，比对原请求指纹和结果引用。查到记录只确认历史提交。若查不到记录，须等原执行停止、连接恢复并核实提交状态后，才能判定未提交。需要[重试](docs/USAGE.md#6-失败后如何继续)时沿用原请求和原输入。
 
 ## 在应用中的位置
 

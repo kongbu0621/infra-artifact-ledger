@@ -57,7 +57,7 @@
 | [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **应用：时间查询、安排变更维护。** 负责用户入口、权限检查和有界维护任务。 | **输入：** 指定时间的问题，或来源变化及影响查询结果。<br/>**产出：** 获准查询结果、绑定准确来源与目标基础修订的维护任务。 | **D1 宿主协调库：** 查询、维护进度与采用结果。旧任务继续引用当时版本；历史关系不直接等于当前可采用资格。 |
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **消费：根据影响结果生成更新提案。** 将变化证据整理成对旧稿的具体修改建议。 | **输入：** 宿主提供的影响结果、新旧来源版本及稿件基础修订。<br/>**产出：** 绑定该修订、附有来源与修改依据的更新提案。 | **无独立库：** 宿主保存提案关联至 D1、准确内容至 D2。通过宿主端口消费，不据此增加 Graphiti 直接依赖或覆盖较新人工修订。 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **支撑：抽取模型调用；协议适配待验。** 为需要模型的关系抽取提供调用身份、预算和恢复机制。 | **输入：** 经宿主冻结的抽取请求、模型配置和预算约束。<br/>**产出：** 模型实际返回、调用状态、用量及接续信息。 | **D1：** Runtime 所属调用记录；准确输入输出经宿主内容端口存 D2。Graphiti 的模型与 embedding 接口仍需适配，不宣称直接兼容。 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **支撑：准确来源版本与证据。** 固定每条时态关系所依据的材料内容。 | **输入：** 原始材料、需要归档的抽取结果及来源引用。<br/>**产出：** 稳定内容标识、不可变版本和保存/读取回执。 | **D2 内容 SQLite：** 元数据及 BLOB 字节。保留新旧内容供追溯；不判断某条关系在什么时间成立。 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **支撑：准确来源版本与证据。** 固定每条时态关系所依据的材料内容。 | **输入：** 原始材料、需要归档的抽取结果及来源引用。<br/>**产出：** 稳定内容标识、不可变版本、写入回执和当次读取结果。 | **D2 内容 SQLite：** 元数据及 BLOB 字节。保留新旧内容供追溯；不判断某条关系在什么时间成立。 |
 
 <a id="raptor-usage"></a>
 ### RAPTOR：从长资料形成分层摘要，再跨层查找
@@ -74,7 +74,7 @@
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **主责：逐层摘要与有依据的综合。** 对工作台给出的分组生成摘要，再综合选中的跨层证据。 | **输入：** 原文片段或下层摘要、准确来源及摘要要求。<br/>**产出：** 上层摘要或综合候选、引用映射与证据覆盖缺口。 | **D2 保存准确摘要，D1 保存生成依据，均由宿主落盘。** 模型经宿主端口调用 Runtime；摘要不能脱离根来源独立成为事实。 |
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **关联：摘要逐层追溯到准确来源。** 记录摘要节点、下层节点与原文版本之间的血缘。 | **输入：** 摘要标识、父子关系、准确来源版本及片段定位。<br/>**产出：** 从上层摘要追溯到原文的关联与受影响节点查询。 | **计划经宿主写入 D1：** 血缘与版本关系，内容引用 D2。检索树投影可进入 D7；本组件不另存可编辑原文。 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **支撑：摘要调用；向量适配待验。** 执行分层摘要所需的模型请求，保存真实调用过程。 | **输入：** 经宿主冻结的摘要请求、原调用身份和预算。<br/>**产出：** 实际摘要响应、用量、调用状态及恢复信息。 | **D1 保存调用记录，准确输入输出由宿主存 D2。** 文本调用不等于已支持 embedding；向量协议及模型版本须单独适配。 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **支撑：保存原文、摘要及来源引用。** 让每次检索和综合都能读回所用内容版本。 | **输入：** 原文字节、各层摘要内容及来源引用。<br/>**产出：** 原文与摘要各自的不可变版本、准确读回及操作回执。 | **D2 内容 SQLite：** 元数据与 BLOB。只管理准确内容，不执行聚类、建树或跨层召回；检索结构归 D7。 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **支撑：保存原文、摘要及来源引用。** 让每次检索和综合都能读回所用内容版本。 | **输入：** 原文字节、各层摘要内容及来源引用。<br/>**产出：** 原文与摘要各自的不可变版本、准确读回及写入回执。 | **D2 内容 SQLite：** 元数据与 BLOB。只管理准确内容，不执行聚类、建树或跨层召回；检索结构归 D7。 |
 | [engineering-experience](https://github.com/kongbu0621/engineering-experience)<br/>Private | **材料：经验长文与案例集合。** 提供适合长文整理和跨案例检索的可追溯材料。 | **输入：** 持续维护的经验正文、案例与证据。<br/>**产出：** 固定 Git 提交和文件范围、经授权选取的资料集合，交工作台导入。 | **D3：Git、Markdown 与文件。** 导入快照可由宿主存 D2 并保留来源；提供材料不等于经验库安装 RAPTOR，生成摘要也不自动改写原文。 |
 
 <a id="graphrag-usage"></a>
@@ -92,7 +92,7 @@
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **主责：实体关系、来源与查询适配。** 表达实体、关系类型及证据，让图中关联能够解释和追溯。 | **输入：** 抽取候选、业务定义版本及来源定位。<br/>**产出：** 类型化、版本化关系，来源关联和提供给检索流程的查询结果。 | **计划经宿主保存 D1 语义记录，派生投影按需进入 D7。** 模型抽出的关系是候选，不因进入图就被判定真实或正式生效。 |
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **主责：综合获准证据、保留引用。** 把跨实体或跨社区的结果组织为可阅读的综合候选。 | **输入：** 有界检索结果、社区报告及可核对的原始来源。<br/>**产出：** 有引用的回答/草稿候选；摘要能力也可供宿主构建社区报告。 | **宿主将生成依据存 D1、准确候选存 D2。** 不接管查询授权或最终采用；社区摘要不能代替支持结论的原始证据。 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **支撑：抽取和摘要调用；新协议待验。** 执行实体关系抽取、社区摘要或最终综合所需的模型请求。 | **输入：** 经宿主冻结的抽取/摘要请求、调用身份与预算。<br/>**产出：** 实际响应、状态、用量和故障接续信息。 | **D1 保存调用记录；准确输入输出经宿主存 D2。** embedding、重排或第三方任务协议须另验；Runtime 不负责社区检测和知识真假判断。 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **支撑：固定材料、社区摘要及证据。** 保留生成报告和回答时真正用过的内容。 | **输入：** 原文、社区报告/摘要、所用证据及来源引用。<br/>**产出：** 准确内容版本、来源引用和保存/读取回执。 | **D2 内容 SQLite：** 元数据与 BLOB。报告是有来源的派生内容，不能覆盖原始事实；图遍历和社区结构由索引适配处理。 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **支撑：固定材料、社区摘要及证据。** 保留生成报告和回答时真正用过的内容。 | **输入：** 原文、社区报告/摘要、所用证据及来源引用。<br/>**产出：** 准确内容版本、来源引用、写入回执和当次读取结果。 | **D2 内容 SQLite：** 元数据与 BLOB。报告是有来源的派生内容，不能覆盖原始事实；图遍历和社区结构由索引适配处理。 |
 | [engineering-experience](https://github.com/kongbu0621/engineering-experience)<br/>Private | **材料：跨案例的实体与关联证据。** 提供设备、故障、处理方法和适用条件等实际案例材料。 | **输入：** 固定版本的经验正文及证据。<br/>**产出：** 经授权的案例集合，供工作台抽取实体、发现关联和核对来源。 | **D3 保留 Git 正文与历史；导入快照可存 D2。** 不自动授权全部经验参与 AI 处理，不因被图索引引用而改变经验原稿。 |
 
 <a id="owl2-usage"></a>
@@ -126,7 +126,7 @@
 | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core)<br/>Public | **按需：核对正式知识资格、记录使用。** 当任务确需正式运行知识时，由 K 判断指定版本是否可用。 | **输入：** 知识版本、使用场景、适用条件及后续反馈。<br/>**产出：** 使用资格结果、采用/使用记录及反馈关联。 | **D4：knowledge.sqlite。** 保留 K 的审查、生效、修订和退役决定权；Wiki 草稿不会因生成或发布而自动通过 K 准入。 |
 | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane)<br/>Public | **按需：生产任务、尝试与验收。** 当任务涉及生产目标时，负责组织执行、核对成果和处理接续。 | **输入：** 获准生产目标、输入版本与验收条件。<br/>**产出：** 生产运行、任务尝试、成果引用、验收决定及接续状态。 | **D5：runs.sqlite。** 引用实际知识、执行和成果记录；普通 Wiki 阅读/整理不必进入 P，机器执行成功不自动构成生产验收。 |
 | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand)<br/>Public | **按需：受限执行并返回可核对证据。** 在获准机器和目录中执行具体任务。 | **输入：** 宿主或 P 委托的任务、允许范围及约束。<br/>**产出：** 执行状态、结果、文件清单和封存证据。 | **D6：jobs.sqlite + 工作/证据文件；Ledger 归档可选。** 只负责执行事实，不替 P 验收或替 K 判定知识有效。 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **支撑：保存准确输入、结果与证据。** 让每一步的实际依据和结果能够核对。 | **输入：** 原材料、实际模型输入输出、成果与验证证据。<br/>**产出：** 内容身份、不可变版本、来源引用及保存/读取回执。 | **D2 内容 SQLite：** 元数据与 BLOB。保存成功只确认内容操作；不代替任务完成、质量合格或发布决定。 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **支撑：保存准确输入、结果与证据。** 让每一步的实际依据和结果能够核对。 | **输入：** 原材料、实际模型输入输出、成果与验证证据。<br/>**产出：** 内容身份、不可变版本、来源引用、写入回执和当次读取结果。 | **D2 内容 SQLite：** 元数据与 BLOB。保存成功只确认内容操作；不代替任务完成、质量合格或发布决定。 |
 
 <a id="交付顺序与数据库辅助视图"></a>
 <a id="database-view"></a>
@@ -169,7 +169,7 @@
 | **llm-wiki-core** · Public，源码候选 | 组织证据、草稿候选、引用映射、更新提案；负责生成与检查规则 | **无独立数据库**；候选及生成依据由工作台保存：任务/修订信息在 D1，准确内容在 D2 | 返回结果及依据，不拥有第二套可编辑正文或最终采用状态 |
 | **knowledge-semantics** · Public，源码候选 | 版本化定义、概念关系、证据关联、血缘和影响查询；具体业务含义由业务层定义 | **计划由宿主存储适配写入 D1**；具体表和迁移合同随实现确定；查询投影按需放 D7 | Wiki 仅直接使用其轻量合同；完整查询经宿主端口，不要求先部署图数据库；宿主提供事务不等于任意跨表写入 |
 | **infra-model-runtime** · Public | 模型配置、原调用身份、状态、用量、预算和恢复信息 | **D1：与工作台协作的同一 SQLite**，管理自己的记录 | 通过既有同库事务合同协作；输入输出按宿主内容端口固定至 D2；本次不另建一份调用账本 |
-| **infra-artifact-ledger** · Public | 准确内容、稳定身份、不可变版本、来源引用、操作回执 | **D2：Ledger SQLite**；当前公共实现用元数据记录及 `payloads` 的 **BLOB** 保存内容字节 | 提供准确版本引用；不负责稿件发布、知识准入或生产验收；库路径由调用方配置，不能把图中一个 D2 理解成全系统强制共库 |
+| **infra-artifact-ledger** · Public | 准确内容、稳定身份、不可变版本、来源引用、[成功写入记录](DATABASE_MAP.md#d2) | **D2：Ledger SQLite**；当前公共实现用元数据记录及 `payloads` 的 **BLOB** 保存内容字节 | 提供准确版本引用；不负责稿件发布、知识准入或生产验收；库路径由调用方配置，不能把图中一个 D2 理解成全系统强制共库 |
 | **domain-operational-knowledge-core（K）** · Public | 正式知识版本、审查、有效性、采用、反馈与退役状态 | **D4：`knowledge.sqlite`**，另有身份等辅助文件；内容使用绑定的 Ledger | K 决定正式知识生命周期；工作台“稿件发布”和 K“知识准入”是不同事实，通过接口交接 |
 | **control-production-plane（P）** · Public | 生产运行、任务尝试、成果引用、验收与接续状态 | **D5：`runs.sqlite`**，另有身份和执行锁等辅助文件 | 按需使用 K、Local Hand 和 Ledger；P 的运行记录引用实际执行与成果，不替它们重写事实 |
 | **infra-local-hand** · Public | 获准机器任务、执行状态、结果、工作文件和封存证据 | **D6：`jobs.sqlite` + 工作目录/证据文件**；Ledger 归档可选 | 宿主或 P 通过接口执行和取回证据；执行成功不直接等于生产验收通过或知识有效 |

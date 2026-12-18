@@ -244,6 +244,10 @@ CLI 接入应按以下顺序处理结果：
 
 `get_operation` 未找到不证明仍在运行或恢复中的旧调用永远不会提交。判定旧调用未提交前，须确认其已停止、连接已恢复并核对提交状态；整个核对过程保留原请求身份。若原成功内容后来损坏，错误可为 `commit_state=committed`，不能据此否认原成功。
 
+首次追加版本时，清单里每个新 Blob 都要提供字节。漏传时返回 `INVALID_INPUT/not_committed`，不进入已有内容的字节核验。
+
+重放引用多个已有 Blob 的版本时，先核对这次重传的所有字节，再逐个核验库内内容。例如，清单引用甲、乙两项，库内甲已损坏，本次重传的乙也有误。此时返回 `INTEGRITY_FAILURE/not_committed`，原提交记录仍保留。用正确的原输入重放时，库内甲的损坏会触发 `INTEGRITY_FAILURE/committed` 并保留原 `result_ref`。两次都不会修补旧内容或增加版本。
+
 成功查询也有边界。get_record/get_history/get_operation 返回 metadata，查询成功不代表关联 bytes 当前完整。先匹配原幂等身份与请求指纹。取用内容时按原引用调用 read_blob，检查整库时用 verify。若本次 append 仅引用既有内容根，指纹不会展开所引用的记录。恢复时还须按[第 8 节](#外部大文件与清单的恢复边界)核对这些记录及外部对象。提交后仅 Blob bytes 损坏时，原成功操作仍可能查到，内容校验应失败。
 
 ## 7. 数据交换、本地与云上边界
@@ -376,7 +380,7 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" -m unittest discover -s tests -p 
 | 对应键传入 `b"x"` | `INTEGRITY_FAILURE` | `INTEGRITY_FAILURE` |
 | 对应键传入 `b""` | `COMMITTED`，`replayed=false` | `COMMITTED`，`replayed=true` |
 
-[输入校验](../src/infra_artifact_ledger/service.py#L314-L346)可能在查历史操作前就拒绝本次调用。此时 `not_committed` 只描述这次尝试，原成功记录仍可查到。按[原操作](../src/infra_artifact_ledger/service.py#L163-L175)核对 `idempotency_record.request_fingerprint`，再比对写入回执的 `result_ref` 和 `recorded_at`，并读回空字节。[重放检查](../src/infra_artifact_ledger/service.py#L482-L491)会校验已存内容。响应丢失时仍应保存并重放完整原输入，不能假定首次写入已成功。
+[输入校验](../src/infra_artifact_ledger/service.py#L314-L346)可能在查历史操作前就拒绝本次调用。此时 `not_committed` 只描述这次尝试，原成功记录仍可查到。按[原操作](../src/infra_artifact_ledger/service.py#L163-L175)核对 `idempotency_record.request_fingerprint`，再比对写入回执的 `result_ref` 和 `recorded_at`，并读回空字节。[重放检查](../src/infra_artifact_ledger/service.py#L482-L492)会校验已存内容。响应丢失时仍应保存并重放完整原输入，不能假定首次写入已成功。
 
 **整库恢复和单文件限额应分别验证。** [快照容量用例](../tests/test_snapshot_resources.py#L318-L380)把 6 个 64 MiB 和 1 个单字节载荷分别写入多个版本。整库已验证载荷为 384 MiB + 1 byte。A1 整包导出返回 `RESOURCE_LIMIT`，同一库在 A2 的独立限额内可创建快照、恢复并逐项读回。此例为合成逻辑验证，文件系统分类由测试替身提供，未验证实际存储设备。单 Blob 仍受 64 MiB 限制。外部清单引用的文件仍由保管方单独恢复。
 

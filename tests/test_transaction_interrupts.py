@@ -88,6 +88,30 @@ class TransactionInterruptTests(unittest.TestCase):
                     if self.ledger._store.connection.in_transaction:
                         self.ledger._store.rollback()
 
+    def test_denied_first_read_rollback_keeps_outcome_and_releases_lock(self):
+        db = self.ledger._store.connection
+        for key, expected in (('create-quarterly', 'IO_ERROR'), ('absent', 'NOT_FOUND')):
+            with self.subTest(key=key):
+                denied = False
+
+                def authorize(code, action, *_):
+                    nonlocal denied
+                    if code == sqlite3.SQLITE_TRANSACTION and action == 'ROLLBACK' and not denied:
+                        denied = True
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+
+                db.set_authorizer(authorize)
+                try:
+                    with self.assertRaises(LedgerError) as caught:
+                        self.ledger.get_operation(SCOPE, 'create_artifact', key)
+                finally:
+                    db.set_authorizer(None)
+                self.assertTrue(denied)
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 (expected, 'not_applicable'))
+                self.assert_preserved()
+
     def test_interrupted_new_write_rolls_back_partial_records(self):
         appended, payloads = append('v2', b'new', parents=['version:quarterly-v1'])
         calls = [(create('artifact:new', key='new'), {}), (appended, dict(payloads=payloads)),

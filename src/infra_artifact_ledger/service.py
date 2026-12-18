@@ -108,7 +108,17 @@ class Ledger:
         try:
             began = not self._store.connection.in_transaction
             self._store.begin()
-            yield
+            try:
+                yield
+            except BaseException as primary:
+                # Give an interrupted ROLLBACK the same cleanup path on a
+                # failed lookup as on a hit, without replacing the read error.
+                try:
+                    if self._store.connection.in_transaction:
+                        self._store.rollback()
+                except BaseException:
+                    BaseException.add_note(primary, "Initial read transaction cleanup failed.")
+                raise
             self._store.rollback()
         except BaseException as error:
             if began:
@@ -152,8 +162,10 @@ class Ledger:
     def get_history(self, artifact_id):
         with self._read():
             _identity(artifact_id)
-            artifact = self._record("artifact", artifact_id)
+            # A missing Artifact may still have versions or a create receipt.
+            # Validate the snapshot before treating the lookup as a clean miss.
             metadata = self._metadata()
+            artifact = self._record("artifact", artifact_id)
             versions = [record for record in metadata["versions"] if record["artifact_id"] == artifact_id]
             version_ids = {record["version_id"] for record in versions}
             provenance = [record for record in metadata["provenance_links"]
@@ -457,7 +469,14 @@ class Ledger:
 
         def require_record(record_kind, original, *, without_time=False):
             field = KINDS[record_kind][1]
-            actual = self._record(record_kind, original[field])
+            try:
+                actual = self._record(record_kind, original[field])
+            except LedgerError as error:
+                if error.code != "NOT_FOUND":
+                    raise
+                # The original request can require a record that the remaining
+                # graph no longer references, e.g. a lost ProvenanceLink.
+                raise LedgerError("INTEGRITY_FAILURE", "Committed record is missing or has the wrong type.") from error
             if without_time:
                 actual = {key: value for key, value in actual.items() if key != "recorded_at"}
             if actual != original:

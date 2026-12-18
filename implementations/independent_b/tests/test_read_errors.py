@@ -81,6 +81,24 @@ class ReadErrorTests(unittest.TestCase):
                         self.assertEqual(self.ledger.read_blob('blob:one'), b'original\x00\xff')
         self.assertEqual(self.ledger.verify()['counts']['idempotency_records'], 2)
 
+    def test_invalid_blob_index_text_keeps_verify_report_and_checks_other_blobs(self):
+        request = append(version='version:two', blob='blob:two', root='root:two', key='second', raw=b'ok')
+        self.ledger.execute(wire(request), payloads={'blob:two': b'ok'})
+        db = self.ledger._db
+        db.execute("UPDATE b_objects SET owned_id=CAST(x'ff' AS TEXT) WHERE owned_id='blob:one'")
+        db.execute("UPDATE b_objects SET content=? WHERE owned_id='blob:two'", (b'xx',))
+        before = self.path.read_bytes()
+        with self.assertRaises(LedgerError) as caught:
+            self.ledger.verify()
+        error = caught.exception
+        self.assertEqual((error.code, error.commit_state), ('INTEGRITY_FAILURE', 'not_applicable'))
+        self.assertIsInstance(error.details, dict)
+        self.assertEqual(set(error.details), {'failures', 'truncated'})
+        self.assertFalse(error.details['truncated'])
+        self.assertIn('blob:two', {item['location'] for item in error.details['failures']})
+        self.assertFalse(db.in_transaction)
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_interrupted_operation_scan_is_not_corruption(self):
         db = self.ledger._db
         before = self.path.read_bytes()

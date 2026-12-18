@@ -172,6 +172,76 @@ class ReplayRecordTests(unittest.TestCase):
             self.change_operation(path, value)
             self.assert_replay_rejected(path, ledger, self.imported)
 
+    def test_missing_artifact_cannot_hide_surviving_receipts_or_versions(self):
+        for change in ('delete', 'move'):
+            with self.subTest(change=change), self.isolated_case() as (path, ledger):
+                with self.assertRaises(LedgerError) as absent:
+                    ledger.get_history('missing:artifact')
+                self.assertEqual(absent.exception.code, 'NOT_FOUND')
+                with closing(sqlite3.connect(path)) as db, db:
+                    is_b = db.execute("SELECT name FROM sqlite_master WHERE name='b_objects'").fetchone()
+                    table, key = ('b_objects', 'owned_id') if is_b else ('records', 'id')
+                    sql = (f'DELETE FROM {table}' if change == 'delete' else
+                           f"UPDATE {table} SET {key}='moved:artifact'")
+                    self.assertEqual(db.execute(sql + f" WHERE {key}='source:artifact'").rowcount, 1)
+                before = path.read_bytes()
+                with open_ledger(path) as reopened:
+                    for handle in (ledger, reopened):
+                        with self.assertRaises(LedgerError) as caught:
+                            handle.get_history('source:artifact')
+                        self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                         ('INTEGRITY_FAILURE', 'not_applicable'))
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_stored_manifest_limit_counts_distinct_blobs_without_reading_payloads(self):
+        with self.isolated_case() as (path, ledger):
+            request = append(version='version:limit', key='limit', raw=b'')
+            body = request['body']
+            body['version']['artifact_id'] = 'source:artifact'
+            names = [f'limit:blob{i}' for i in range(5)]
+            entries = [dict(entry_key=str(i), blob_ref=ref)
+                       for i, ref in enumerate(names + names[:1])]
+            body['blobs'] = [dict(body['blobs'][0], blob_ref=ref) for ref in names]
+            body['content_roots'] = [dict(content_root_ref='root:one', kind='manifest',
+                                          manifest_ref='limit:manifest')]
+            body['manifests'] = [dict(manifest_ref='limit:manifest', entries=entries,
+                                      digest=sha(wire(dict(entries=entries))))]
+            ledger.execute(wire(request), payloads=dict.fromkeys(names, b''))
+            # At exactly 256 MiB of declared lengths the bytes disagree, but
+            # metadata reads are valid. One more byte breaks the graph itself.
+            for ref in names[:4]:
+                value = ledger.get_record('blob', ref)
+                self.change_record(path, ref, dict(value, byte_length=64 * 1024 * 1024))
+            self.assertEqual(self.operation(ledger, request)['result_ref'], 'version:limit')
+            self.assertEqual(len(ledger.get_history('source:artifact')['versions']), 2)
+            ref = names[-1]
+            self.change_record(path, ref, dict(ledger.get_record('blob', ref), byte_length=1))
+            before = path.read_bytes()
+            for name, read in (('operation', lambda: self.operation(ledger, request)),
+                               ('history', lambda: ledger.get_history('source:artifact'))):
+                with self.subTest(read=name):
+                    with self.assertRaises(LedgerError) as caught:
+                        read()
+                    self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                     ('INTEGRITY_FAILURE', 'not_applicable'))
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_invalid_text_in_operation_index_is_corruption_even_on_a_miss(self):
+        with self.isolated_case() as (path, ledger):
+            with closing(sqlite3.connect(path)) as db, db:
+                is_b = db.execute("SELECT name FROM sqlite_master WHERE name='b_operations'").fetchone()
+                table, key = ('b_operations', 'request_key') if is_b else ('operations', 'key')
+                result = db.execute(f"UPDATE {table} SET scope=CAST(x'ff' AS TEXT) WHERE {key}='source:append'")
+                self.assertEqual(result.rowcount, 1)
+            before = path.read_bytes()
+            for call in self.calls[:2]:
+                with self.subTest(kind=call[0]['operation_kind']):
+                    with self.assertRaises(LedgerError) as caught:
+                        self.operation(ledger, call[0])
+                    self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                     ('INTEGRITY_FAILURE', 'not_applicable'))
+            self.assertEqual(path.read_bytes(), before)
+
     def test_displaced_operation_is_not_an_absent_request(self):
         request = self.calls[1][0]
         original = tuple(request[key] for key in ('idempotency_scope_ref', 'operation_kind', 'idempotency_key'))

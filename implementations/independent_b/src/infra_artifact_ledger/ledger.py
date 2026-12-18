@@ -67,6 +67,24 @@ class Ledger:
                 raise
             BaseException.add_note(value, 'Ledger connection cleanup also failed.')
 
+    def _end_view(self, *, read_failed=False):
+        try:
+            self._db.execute('ROLLBACK')
+        except sqlite3.Error as error:
+            # Retry only release of our own, still-active read transaction.
+            # Never repeat a query or swallow the original SQLite failure.
+            code = getattr(error, 'sqlite_errorcode', 0) & 255
+            if code in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_ABORT, sqlite3.SQLITE_AUTH):
+                try:
+                    if self._db.in_transaction:
+                        self._db.execute('ROLLBACK')
+                except BaseException:
+                    BaseException.add_note(error, 'Read lock release failed; close the handle.')
+                else:
+                    if read_failed:
+                        return  # The primary error survives; cleanup is complete.
+            raise
+
     @contextmanager
     def _view(self):
         # BEGIN can take effect before an exception reaches the caller. Include
@@ -79,12 +97,12 @@ class Ledger:
         except BaseException as error:
             try:
                 if started:
-                    self._db.execute('ROLLBACK')
+                    self._end_view(read_failed=True)
             except BaseException:
                 BaseException.add_note(error, 'Read cleanup also failed; close the handle before continuing.')
             raise
         else:
-            self._db.execute('ROLLBACK')
+            self._end_view()
 
     def _objects(self):
         objects = {}
@@ -142,14 +160,23 @@ class Ledger:
         # A successful operation must resolve to an intact metadata graph.
         # Payload damage is checked separately and cannot erase a receipt.
         objects, operations = self._objects(), self._operations()
-        c.graph(objects, operations)
+        try:
+            c.graph(objects, operations)
+        except c.LedgerError as exc:
+            # Limits on an incoming package are input errors. An impossible
+            # closure already in this database is damaged metadata.
+            if exc.code != 'RESOURCE_LIMIT':
+                raise
+            raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored content size') from exc
         return objects, operations
 
     @_read
     def get_history(self, artifact_id):
-        artifact = self._record('artifact', artifact_id)
+        c.stable(artifact_id)
         objects, _ = self._checked_metadata()
-        return c.success_data(_history(objects, artifact_id, artifact))
+        artifact = objects.get(artifact_id)
+        c.require(artifact is not None and artifact[0] == 'artifact', 'record not found', 'NOT_FOUND')
+        return c.success_data(_history(objects, artifact_id, artifact[1]))
 
     def _operation(self, triple):
         row = self._db.execute('SELECT document FROM b_operations WHERE scope=? AND kind=? AND request_key=?', triple).fetchone()
@@ -197,7 +224,16 @@ class Ledger:
             note('metadata', exc.message)
         # Always visit every stored blob, including after the report fills up.
         verified_count = verified_bytes = 0
-        for identity, in self._db.execute("SELECT owned_id FROM b_objects WHERE kind='blob'"):
+        # Decode each index inside the reporting boundary. An invalid TEXT
+        # value must not abort cursor iteration and hide the next bad Blob.
+        for kind, key in self._db.execute(
+                "SELECT typeof(owned_id), CAST(owned_id AS BLOB) FROM b_objects WHERE kind='blob'"):
+            try:
+                c.require(kind == 'text', 'invalid blob ID type', 'INTEGRITY_FAILURE')
+                identity = storage.decode_text(key)
+            except c.LedgerError as exc:
+                note('blob', exc.message)
+                continue
             try:
                 raw = self._blob(identity)
                 verified_count += 1

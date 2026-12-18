@@ -37,6 +37,15 @@ def path_value(path):
         raise c.LedgerError('INVALID_INPUT', 'invalid database path') from exc
 
 
+def decode_text(raw):
+    # The default adapter reports malformed SQLite TEXT as an uncoded
+    # OperationalError, which is indistinguishable from a failed connection.
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored UTF-8 text') from exc
+
+
 def connect(path):
     # Inspect the fixed header before SQLite can recover a foreign hot journal.
     # A clean-file application_id check after connecting would be too late.
@@ -52,6 +61,7 @@ def connect(path):
     db = sqlite3.connect('file:' + quote(str(path), safe='/') + '?mode=rw',
                          uri=True, isolation_level=None, timeout=5.0)
     try:
+        db.text_factory = decode_text
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA trusted_schema=OFF')
         c.require(db.execute('PRAGMA application_id').fetchone()[0] == APPLICATION_ID

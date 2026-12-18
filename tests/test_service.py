@@ -219,6 +219,29 @@ class ServiceBoundaryTests(unittest.TestCase):
             encode(record).decode(), "artifact:other", "create-quarterly"))
         self.assert_error("INTEGRITY_FAILURE", lambda: self.ledger.execute(encode(create())), "committed")
 
+    def test_replay_requires_original_provenance_even_if_remaining_graph_is_valid(self):
+        self.append()
+        request, payloads, _ = self.append("v2", parents=["version:quarterly-v1"],
+                                          key="append\x00v2", provenance=True)
+        package = import_kwargs(self.ledger.export_bundle())
+        with initialize(Path(self.directory.name) / "copy.sqlite") as target:
+            target.execute(encode(import_request()), **package)
+            db = target._store
+            db.execute("DELETE FROM refs WHERE source_id='provenance:quarterly-v2'")
+            self.assertEqual(db.execute("DELETE FROM records WHERE kind='provenance_link'").rowcount, 1)
+            self.assertEqual(target.verify()["counts"]["provenance_links"], 0)
+            before = target.export_bundle()
+            for original, args in ((request, {"payloads": payloads}), (import_request(), package)):
+                with self.subTest(kind=original["operation_kind"]):
+                    op = target.get_operation(original["idempotency_scope_ref"], original["operation_kind"],
+                                              original["idempotency_key"])["idempotency_record"]
+                    error = self.assert_error("INTEGRITY_FAILURE",
+                                              lambda: target.execute(encode(original), **args), "committed")
+                    for field in ("result_ref", "recorded_at", "operation_kind",
+                                  "idempotency_key", "idempotency_scope_ref"):
+                        self.assertEqual(error.details[field], op[field])
+                    self.assertEqual(target.export_bundle(), before)
+
     def test_import_replay_validates_original_records_while_permitting_new_history(self):
         self.append()
         bundle = self.ledger.export_bundle()

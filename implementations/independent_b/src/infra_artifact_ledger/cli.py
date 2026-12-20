@@ -6,8 +6,8 @@ import os
 import stat
 import sys
 from . import contract as c
-from . import initialize, open as open_ledger
-from .storage import Output, _closing, path_value, publish
+from .ledger import initialize, _open as open_ledger
+from .storage import DatabaseBinding, Output, _closing, path_value, publish
 
 EXITS = {**dict.fromkeys(('INVALID_INPUT', 'UNSUPPORTED_VERSION', 'UNSUPPORTED_PROFILE', 'RESOURCE_LIMIT'), 2),
          'NOT_FOUND': 3, 'IDENTITY_CONFLICT': 4, 'IDEMPOTENCY_CONFLICT': 4,
@@ -90,8 +90,9 @@ def _run_with_outputs(args, pending):
         destinations = (args.output,) if args.command == 'read-blob' else (args.package, args.descriptor)
         try:
             requested = path_value(args.db)
-            database = requested.resolve()
-            protected = {str(database) + suffix for suffix in ('', '-journal', '-wal', '-shm')}
+            database = requested.parent.resolve() / requested.name
+            resolved = database.resolve()
+            protected = {str(resolved) + suffix for suffix in ('', '-journal', '-wal', '-shm')}
             outputs = tuple(Output(value) for value in destinations)
             seen = set()
             for output in outputs:
@@ -108,9 +109,12 @@ def _run_with_outputs(args, pending):
             raise c.LedgerError('NOT_FOUND', 'database does not exist') from exc
         except OSError as exc:
             raise c.LedgerError('IO_ERROR', 'database identity unavailable') from exc
+        selection = DatabaseBinding(requested, database, original)
         for output in outputs:
-            output.source = requested, database, original
-    ledger = initialize(args.db) if args.command == 'init' else open_ledger(args.db)
+            output.source = selection
+        ledger = open_ledger(requested, selection=selection)
+    else:
+        ledger = initialize(args.db) if args.command == 'init' else open_ledger(args.db)
     result, write_identity = None, {}
     primary = None
     try:

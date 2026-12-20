@@ -18,7 +18,7 @@ import tempfile
 from ._publication import link_file, owned
 from .errors import EXIT_CODES, LedgerError
 from .fingerprint import canonical_bytes, digest_bytes
-from .service import initialize, open as open_ledger
+from .service import initialize, _open as open_ledger
 from .validation import (
     MAX_BLOB, MAX_DESCRIPTOR, MAX_JSON, MAX_PACKAGE, MAX_PAYLOAD,
     parse_json, validate_operation_query, validate_request, validate_stable_id,
@@ -371,7 +371,11 @@ def _dispatch_command(args, pending):
             outputs = _check_output_paths(args.db, args.package, args.descriptor)
         elif args.command == "read-blob":
             outputs = _check_output_paths(args.db, args.output)
-        handle = initialize(args.db) if args.command == "init" else open_ledger(args.db)
+        if outputs:
+            requested, target, identity = outputs[0].source
+            handle = open_ledger(requested, selection=(target, identity))
+        else:
+            handle = initialize(args.db) if args.command == "init" else open_ledger(args.db)
         for output in outputs:
             output.check()
         if args.command == "init":

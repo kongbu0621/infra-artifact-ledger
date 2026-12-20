@@ -121,6 +121,7 @@ class Ledger:
                     BaseException.add_note(primary, "Initial read transaction cleanup failed.")
                 raise
             self._store.rollback()
+            self._store.check_database()
         except BaseException as error:
             if began:
                 try:
@@ -395,6 +396,7 @@ class Ledger:
                 self._store.check_database()
                 self._store.rollback()
                 began = False
+                self._store.check_database()
                 return self._success(previous, replayed=True)
             current = self._metadata()
             self._verify_indexes(current)
@@ -423,6 +425,9 @@ class Ledger:
             committing = True
             self._store.commit()
             committed = True
+            # COMMIT can wait while the caller's name is redirected. Preserve
+            # the confirmed outcome and original receipt if the name changed.
+            self._store.check_database()
             return self._success(operation_record)
         except BaseException as error:
             if not isinstance(error, Exception):
@@ -652,7 +657,11 @@ def initialize(path):
 
 def open(path):
     """Open an existing, exactly compatible Ledger without migration."""
+    return _open(path)
+
+
+def _open(path, *, selection=None):
     try:
-        return Ledger(SQLiteStore.connect(path))
+        return Ledger(SQLiteStore.connect(path, selection=selection))
     except Exception as error:
         raise _error(error, "not_applicable") from error

@@ -82,8 +82,8 @@ class ReadTransactionTests(unittest.TestCase):
 from unittest.mock import patch
 from infra_artifact_ledger import cli
 real_open = cli.open_ledger
-def closed_open(path):
-    ledger = real_open(path)
+def closed_open(path, **options):
+    ledger = real_open(path, **options)
     ledger.close()
     return ledger
 with patch.object(cli, 'open_ledger', side_effect=closed_open):

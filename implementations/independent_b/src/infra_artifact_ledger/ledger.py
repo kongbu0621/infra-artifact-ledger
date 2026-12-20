@@ -45,10 +45,9 @@ def _identity_details(op):
 
 
 class Ledger:
-    def __init__(self, connection, path, identity):
+    def __init__(self, connection, binding):
         self._db = connection
-        self._path = path
-        self._identity = identity
+        self._binding = binding
 
     def close(self):
         try:
@@ -94,14 +93,14 @@ class Ledger:
     def _view(self):
         # BEGIN can take effect before an exception reaches the caller. Include
         # that attempt in cleanup, but never roll back a preexisting transaction.
-        storage.check_binding(self._path, self._identity)
+        self._binding.check(sidecars=True)
         started = not self._db.in_transaction
         try:
             self._db.execute('BEGIN')
             started = True
             storage.validate_format(self._db)
             yield
-            storage.require_same_file(self._path, self._identity)
+            self._binding.check()
         except BaseException as error:
             try:
                 if started:
@@ -111,6 +110,7 @@ class Ledger:
             raise
         else:
             self._end_view()
+            self._binding.check()
 
     def _objects(self):
         objects = {}
@@ -331,7 +331,7 @@ class Ledger:
             # Include BEGIN acknowledgement failures in cleanup, without
             # claiming a transaction already active on this handle. Reading
             # the state first also rejects a closed handle before any attempt.
-            storage.check_binding(self._path, self._identity)
+            self._binding.check(sidecars=True)
             started = not self._db.in_transaction
             self._db.execute('BEGIN IMMEDIATE')
             started = True
@@ -367,9 +367,10 @@ class Ledger:
                     raise
                 for identity in blob_ids:
                     self._blob(identity)
-                storage.require_same_file(self._path, self._identity)
+                self._binding.check()
                 self._db.execute('ROLLBACK')
                 started = False
+                self._binding.check()
                 return _response(original, True)
             original = None
             now = _now()
@@ -437,11 +438,13 @@ class Ledger:
                 if key not in operations:
                     self._db.execute('INSERT INTO b_operations VALUES (?,?,?,?)', (*key, c.encode(item)))
             response = _response(op, False)
-            storage.require_same_file(self._path, self._identity)
+            self._binding.check()
             attempted_commit = True
             self._db.execute('COMMIT')
             committed = True
             started = False
+            # A path change during COMMIT cannot undo a confirmed write.
+            self._binding.check()
             return response
         except BaseException as exc:
             if not isinstance(exc, Exception):
@@ -548,4 +551,8 @@ def initialize(path):
 
 
 def open(path):
-    return Ledger(*storage.open_connection(path))
+    return _open(path)
+
+
+def _open(path, *, selection=None):
+    return Ledger(*storage.open_connection(path, selection))

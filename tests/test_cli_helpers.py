@@ -2,6 +2,7 @@
 
 import errno
 import os
+import sqlite3
 from pathlib import Path
 import stat
 import tempfile
@@ -19,6 +20,58 @@ class CLIFileBoundaryTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
+    def test_changed_export_source_is_rejected_before_sqlite_recovers_another_database(self):
+        for redirect in (True, False):
+            with self.subTest(redirect=redirect):
+                root = self.root / str(redirect)
+                left, right, alias = root / "left", root / "right", root / "current"
+                for directory in (left, right):
+                    directory.mkdir(parents=True)
+                    initialize(directory / "db").close()
+                alias.symlink_to(left, target_is_directory=True)
+                # Freeze a genuine hot journal with its corresponding uncommitted image.
+                other = right / "db"
+                journal = right / "db-journal"
+                db = sqlite3.connect(other, isolation_level=None)
+                try:
+                    db.execute("PRAGMA cache_size=1")
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("CREATE TABLE pending(data BLOB)")
+                    db.execute("INSERT INTO pending VALUES(zeroblob(100000))")
+                    image, hot = other.read_bytes(), journal.read_bytes()
+                    self.assertEqual(hot[:8], bytes.fromhex("d9d505f920a163d7"))
+                finally:
+                    db.close()
+                other.write_bytes(image)
+                journal.write_bytes(hot)
+                original_open = cli.open_ledger
+
+                def switch(*args, **kwargs):
+                    if redirect:
+                        alias.unlink()
+                        alias.symlink_to(right, target_is_directory=True)
+                    else:
+                        left.rename(root / "saved")
+                        right.rename(left)
+                    return original_open(*args, **kwargs)
+
+                args = ["export", "--db", str(alias / "db"), "--package", str(root / "pkg"),
+                        "--descriptor", str(root / "desc")]
+                with patch.object(cli, "open_ledger", side_effect=switch):
+                    with self.assertRaises(LedgerError) as caught:
+                        cli._dispatch(cli._parser().parse_args(args))
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ("IO_ERROR", "not_applicable"))
+                self.assertFalse((root / "pkg").exists())
+                self.assertFalse((root / "desc").exists())
+                self.assertTrue((alias / "db-journal").exists(), "replacement journal was consumed")
+                self.assertEqual((alias / "db-journal").read_bytes(), hot)
+                self.assertEqual((alias / "db").read_bytes(), image)
+                # A deliberate open of that database must still perform normal recovery.
+                with open_ledger(alias / "db") as recovered:
+                    self.assertEqual(recovered.verify()["counts"]["artifacts"], 0)
+                self.assertFalse((alias / "db-journal").exists())
+
     def test_export_checks_database_selected_before_open(self):
         for suffix in ("-journal", "-wal", "-shm"):
             with self.subTest(suffix=suffix):
@@ -32,10 +85,12 @@ class CLIFileBoundaryTests(unittest.TestCase):
                 args = ["export", "--db", str(link / "db"), "--package", str(package),
                         "--descriptor", str(descriptor)]
 
-                def switch(path):
+                original_open = cli.open_ledger
+
+                def switch(path, **options):
                     link.unlink()
                     link.symlink_to(right, target_is_directory=True)
-                    return open_ledger(path)
+                    return original_open(path, **options)
 
                 before = (right / "db").read_bytes()
                 with patch.object(cli, "open_ledger", side_effect=switch):
@@ -190,8 +245,10 @@ class CLIFileBoundaryTests(unittest.TestCase):
         args = ["export", "--db", str(db), "--package", str(package), "--descriptor", str(descriptor)]
         for target in (package, descriptor):
             with self.subTest(target=target.name):
-                def opened(path):
-                    ledger = open_ledger(path)
+                original_open = cli.open_ledger
+
+                def opened(path, **options):
+                    ledger = original_open(path, **options)
                     close = ledger.close
 
                     def replace_after_close():

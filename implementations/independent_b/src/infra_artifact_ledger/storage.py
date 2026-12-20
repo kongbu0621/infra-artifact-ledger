@@ -65,7 +65,7 @@ def _check_header(path, expected):
     info = path.lstat()
     # On initial publication the file identity is already known. Never
     # adopt a replacement as the baseline for header inspection or recovery.
-    if expected is not None and not os.path.samestat(info, expected):
+    if not os.path.samestat(info, expected):
         raise OSError('published database was replaced')
     c.require(stat.S_ISREG(info.st_mode), 'database must be a regular file')
     c.require(info.st_size >= 100, 'short database header', 'UNSUPPORTED_VERSION')
@@ -89,7 +89,6 @@ def _check_header(path, expected):
               'not an independent B database; use portable import', 'UNSUPPORTED_VERSION')
     c.require(header[18:20] == b'\x01\x01', 'unsupported journal mode', 'UNSUPPORTED_PROFILE')
     _check_sidecars(path)
-    return info
 
 
 def _check_sidecars(path):
@@ -105,9 +104,26 @@ def _check_sidecars(path):
                   'invalid rollback journal', 'INTEGRITY_FAILURE')
 
 
-def check_binding(path, expected):
-    require_same_file(path, expected)
-    _check_sidecars(path)
+class DatabaseBinding:
+    """Retain both the caller's name and SQLite's journal location."""
+
+    def __init__(self, requested, target, identity):
+        self.requested = requested
+        self.target = target
+        self.identity = identity
+
+    def check(self, *, sidecars=False):
+        # A redirected directory can contain a hard link to the same inode
+        # but name entirely different rollback files.
+        try:
+            parent = self.requested.parent.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise OSError('database directory unavailable') from exc
+        if parent != self.target.parent:
+            raise OSError('database directory changed')
+        require_same_file(self.target, self.identity)
+        if sidecars:
+            _check_sidecars(self.target)
 
 
 def _layout(db):
@@ -133,19 +149,22 @@ def validate_format(db):
               'B format marker', 'UNSUPPORTED_VERSION')
 
 
-def connect(path, expected=None):
-    info = _check_header(path, expected)
+def connect(binding):
+    path = binding.target
+    binding.check()
+    _check_header(path, binding.identity)
+    binding.check()
     # A competing writer briefly takes a shared lock before it can reserve
     # the database. Give COMMIT time to outlast that lock without replaying.
     db = sqlite3.connect(path.as_uri() + '?mode=rw',
                          uri=True, isolation_level=None, timeout=5.0)
     try:
         db.text_factory = decode_text
-        check_binding(path, info)
+        binding.check(sidecars=True)
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA trusted_schema=OFF')
         validate_format(db)
-        require_same_file(path, info)
+        binding.check(sidecars=True)
         return db
     except BaseException as exc:
         _close_after_failure(db, exc)
@@ -253,8 +272,8 @@ def initialize_connection(path):
             with _link_from_fd(pin, path, identity) as directory:
                 published = True
                 sync_directory(directory)
-        require_same_file(path, built)
-        opened = connect(path, built)
+        binding = DatabaseBinding(path, parent / path.name, built)
+        opened = connect(binding)
     except FileExistsError as exc:
         primary = c.LedgerError('IDENTITY_CONFLICT', 'database target exists')
         raise primary from exc
@@ -279,26 +298,30 @@ def initialize_connection(path):
     # The published name must still designate the file we built, including
     # after a concurrent rename during reopen or staging-link removal.
     try:
-        require_same_file(path, built)
+        binding.check()
     except BaseException as exc:
         _close_after_failure(opened, exc)
         if isinstance(exc, OSError):
             raise c.LedgerError('IO_ERROR', 'published database changed',
                                 details={'target_published': True}) from exc
         raise
-    return opened, path, built
+    return opened, binding
 
 
-def open_connection(path):
+def open_connection(path, selection=None):
     path = path_value(path)
     try:
-        info = path.lstat()
-        return connect(path, info), path, info
+        if selection is None:
+            target = path.parent.resolve(strict=True) / path.name
+            selection = DatabaseBinding(path, target, target.lstat())
+        elif selection.requested != path:
+            raise OSError('database request changed')
+        return connect(selection), selection
     except FileNotFoundError as exc:
         raise c.LedgerError('NOT_FOUND', 'database does not exist') from exc
     except sqlite3.DatabaseError as exc:
         raise c.LedgerError(read_error_code(exc), 'database open failed') from exc
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise c.LedgerError('IO_ERROR', 'database open failed') from exc
 
 
@@ -337,10 +360,7 @@ class Output:
     def check(self):
         try:
             if self.source is not None:
-                requested, selected, original = self.source
-                if requested.resolve(strict=True) != selected:
-                    raise OSError('database location changed')
-                require_same_file(selected, original)
+                self.source.check()
             if not (os.path.samestat(self.identity, self.parent.stat())
                     and os.path.samestat(self.identity, self.target.parent.stat())):
                 raise OSError('output directory changed')

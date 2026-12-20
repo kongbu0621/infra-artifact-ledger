@@ -122,12 +122,11 @@ def _check_sidecars(path):
 def _check_database(requested, target, expected):
     # SQLite uses the resolved filename. Keep the caller's name bound too,
     # so switching a directory symlink cannot silently route writes to its old DB.
-    if requested != target:
-        try:
-            if requested.resolve(strict=True) != target:
-                raise OSError("The database path now resolves to another location.")
-        except RuntimeError as error:
-            raise OSError("Cannot resolve the database path.") from error
+    try:
+        if requested.resolve(strict=True) != target:
+            raise OSError("The database path now resolves to another location.")
+    except RuntimeError as error:
+        raise OSError("Cannot resolve the database path.") from error
     _same_file(target, expected)
 
 
@@ -237,19 +236,22 @@ class SQLiteStore:
         self.closed = False
 
     @classmethod
-    def connect(cls, path, *, create=False, published_stat=None):
-        target = _path(path)
+    def connect(cls, path, *, create=False, selection=None):
+        requested = _path(path)
         if create:
-            return cls._initialize(target)
-        requested = target
-        expected = published_stat
-        if expected is None:
+            return cls._initialize(requested)
+        if selection is None:
             try:
                 # SQLite looks up recovery files beside the resolved main file.
-                target = target.resolve(strict=True)
+                target = requested.resolve(strict=True)
                 expected = target.stat(follow_symlinks=False)
             except FileNotFoundError as error:
                 raise LedgerError("NOT_FOUND", "Database path does not exist.") from error
+        else:
+            # Initialization and CLI output checks already selected a file.
+            # Do not adopt a different hot database before the first PRAGMA.
+            target, expected = selection
+            _check_database(requested, target, expected)
         binding = requested, target, expected
         _preflight(target, expected)
         _check_binding(*binding)
@@ -319,9 +321,9 @@ class SQLiteStore:
             except FileExistsError as error:
                 raise LedgerError("IDENTITY_CONFLICT", "Database target already exists; it will not be overwritten.") from error
         _same_file(target, published_stat)
-        result = cls.connect(target, published_stat=published_stat)
+        result = cls.connect(target, selection=(parent / target.name, published_stat))
         try:
-            _same_file(target, published_stat)
+            result.check_database()
         except BaseException as error:
             _close_after_failure(result, error)
             raise

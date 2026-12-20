@@ -260,6 +260,83 @@ class StorageCleanupTests(unittest.TestCase):
                     with open_ledger(target) as ledger:
                         self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
 
+    def test_directory_switch_at_transaction_end_retains_the_durable_outcome(self):
+        for action in ('read', 'write', 'replay'):
+            with self.subTest(action=action):
+                root = self.root / action
+                left, right, alias = root / 'left', root / 'right', root / 'current'
+                for directory in (left, right):
+                    directory.mkdir(parents=True)
+                    initialize(directory / 'db').close()
+                alias.symlink_to(left, target_is_directory=True)
+                request = create()
+                raw = wire(request)
+                boundary = 'COMMIT' if action == 'write' else 'ROLLBACK'
+                seen = []
+
+                def switch(sql):
+                    if sql == boundary:
+                        alias.unlink()
+                        alias.symlink_to(right, target_is_directory=True)
+                        seen.append(sql)
+
+                with open_ledger(alias / 'db') as ledger:
+                    first = ledger.execute(raw) if action == 'replay' else None
+                    db = ledger._db
+                    db.set_trace_callback(switch)
+                    try:
+                        with self.assertRaises(LedgerError) as caught:
+                            ledger.verify() if action == 'read' else ledger.execute(raw)
+                    finally:
+                        db.set_trace_callback(None)
+                    self.assertEqual(seen, [boundary])
+                    self.assertFalse(db.in_transaction)
+                    error = caught.exception
+                    state = 'not_applicable' if action == 'read' else 'committed'
+                    self.assertEqual((error.code, error.commit_state), ('IO_ERROR', state))
+                with open_ledger(right / 'db') as replacement:
+                    self.assertEqual(replacement.verify()['counts']['artifacts'], 0)
+                with open_ledger(left / 'db') as original:
+                    self.assertEqual(original.verify()['counts']['artifacts'], int(action != 'read'))
+                    if action != 'read':
+                        keys = ('idempotency_scope_ref', 'operation_kind', 'idempotency_key')
+                        lookup = original.get_operation(*(request[key] for key in keys))
+                        record = lookup['idempotency_record']
+                        for key in (*keys, 'result_ref', 'recorded_at'):
+                            self.assertEqual(error.details[key], record[key])
+                        retried = original.execute(raw)
+                        self.assertTrue(retried['replayed'])
+                        self.assertEqual(retried['recorded_at'], record['recorded_at'])
+                        if first is not None:
+                            self.assertEqual(retried, dict(first, replayed=True))
+
+    def test_same_main_file_does_not_allow_switching_the_journal_directory(self):
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh):
+                root = self.root / str(fresh)
+                left, right, alias = root / 'left', root / 'right', root / 'current'
+                left.mkdir(parents=True)
+                right.mkdir()
+                alias.symlink_to(left, target_is_directory=True)
+                if not fresh:
+                    initialize(left / 'db').close()
+                with (initialize if fresh else open_ledger)(alias / 'db') as ledger:
+                    os.link(left / 'db', right / 'db')
+                    alias.unlink()
+                    alias.symlink_to(right, target_is_directory=True)
+                    self.assertTrue((alias / 'db').samefile(left / 'db'))
+                    with self.assertRaises(LedgerError) as caught:
+                        ledger.verify()
+                    self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                     ('IO_ERROR', 'not_applicable'))
+                    with self.assertRaises(LedgerError) as caught:
+                        ledger.execute(wire(create()))
+                    self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                     ('IO_ERROR', 'not_committed'))
+                    alias.unlink()
+                    alias.symlink_to(left, target_is_directory=True)
+                    self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
+
     def test_directory_switch_during_transaction_preserves_commit_state(self):
         for action, state in (('read', 'not_applicable'), ('write', 'not_committed'), ('replay', 'committed')):
             with self.subTest(action=action):

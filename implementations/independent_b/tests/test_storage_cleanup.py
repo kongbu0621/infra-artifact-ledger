@@ -229,6 +229,49 @@ class StorageCleanupTests(unittest.TestCase):
                     with open_ledger(path) as ledger:
                         self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
 
+    def test_directory_switch_during_transaction_preserves_commit_state(self):
+        for action, state in (('read', 'not_applicable'), ('write', 'not_committed'), ('replay', 'committed')):
+            with self.subTest(action=action):
+                root = self.root / action
+                original, replacement, alias = root / 'original', root / 'replacement', root / 'alias'
+                for directory in (original, replacement):
+                    directory.mkdir(parents=True)
+                    initialize(directory / 'db').close()
+                alias.symlink_to(original, target_is_directory=True)
+                with open_ledger(alias / 'db') as ledger:
+                    request = wire(create())
+                    first = ledger.execute(request) if action == 'replay' else None
+                    db = ledger._db
+                    switched = []
+
+                    def switch(sql):
+                        if not switched and sql.startswith('INSERT' if action == 'write' else 'SELECT'):
+                            alias.unlink()
+                            alias.symlink_to(replacement, target_is_directory=True)
+                            switched.append(sql)
+
+                    db.set_trace_callback(switch)
+                    try:
+                        with self.assertRaises(LedgerError) as caught:
+                            ledger.verify() if action == 'read' else ledger.execute(request)
+                    finally:
+                        db.set_trace_callback(None)
+                    self.assertEqual(len(switched), 1)
+                    error = caught.exception
+                    self.assertEqual((error.code, error.commit_state), ('IO_ERROR', state))
+                    self.assertFalse(db.in_transaction)
+                    alias.unlink()
+                    alias.symlink_to(original, target_is_directory=True)
+                    if first is not None:
+                        self.assertEqual(error.details['result_ref'], first['result_ref'])
+                        self.assertEqual(error.details['recorded_at'], first['recorded_at'])
+                        self.assertEqual(ledger.execute(request), dict(first, replayed=True))
+                    else:
+                        self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
+                        self.assertFalse(ledger.execute(request)['replayed'])
+                with open_ledger(replacement / 'db') as other:
+                    self.assertEqual(other.verify()['counts']['artifacts'], 0)
+
     def test_each_transaction_checks_new_sidecars_and_main_file_replacement(self):
         for write in (False, True):
             for suffix, code in (('-wal', 'UNSUPPORTED_PROFILE'), ('-shm', 'UNSUPPORTED_PROFILE'),

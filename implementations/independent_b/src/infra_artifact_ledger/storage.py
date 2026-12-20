@@ -49,7 +49,7 @@ def decode_text(raw):
         raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored UTF-8 text') from exc
 
 
-def _require_same_file(path, expected):
+def require_same_file(path, expected):
     try:
         current = path.lstat()
     except OSError as exc:
@@ -80,7 +80,7 @@ def _check_header(path, expected):
     except (OSError, subprocess.SubprocessError) as exc:
         raise OSError('database header inspection failed') from exc
     header = result.stdout
-    _require_same_file(path, info)
+    require_same_file(path, info)
     if len(header) != 100:
         raise OSError('incomplete database header inspection')
     c.require(header[:16] == b'SQLite format 3\x00'
@@ -106,7 +106,7 @@ def _check_sidecars(path):
 
 
 def check_binding(path, expected):
-    _require_same_file(path, expected)
+    require_same_file(path, expected)
     _check_sidecars(path)
 
 
@@ -145,7 +145,7 @@ def connect(path, expected=None):
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA trusted_schema=OFF')
         validate_format(db)
-        _require_same_file(path, info)
+        require_same_file(path, info)
         return db
     except BaseException as exc:
         _close_after_failure(db, exc)
@@ -172,18 +172,23 @@ def _closing(resource):
         resource.close()
 
 
-def sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+@contextmanager
+def _descriptor(fd):
     try:
-        os.fsync(fd)
+        yield fd
     except BaseException as primary:
         try:
             os.close(fd)
         except BaseException as cleanup:
-            primary.add_note('Directory close also failed: ' + type(cleanup).__name__)
+            primary.add_note('Descriptor close also failed: ' + type(cleanup).__name__)
         raise
     else:
         os.close(fd)
+
+
+def sync_directory(path):
+    with _descriptor(os.open(path, os.O_RDONLY | os.O_DIRECTORY)) as fd:
+        os.fsync(fd)
 
 
 def _require_unused(path):
@@ -211,10 +216,10 @@ def initialize_connection(path):
                 prefix='.ledger-b-', dir=path.parent, delete=False)) as source:
             built = os.fstat(source.fileno())
             stage = Path(source.name)
-            _require_same_file(stage, built)
+            require_same_file(stage, built)
             db = sqlite3.connect(stage.as_uri() + '?mode=rw', uri=True, isolation_level=None)
             try:
-                _require_same_file(stage, built)
+                require_same_file(stage, built)
                 db.execute('PRAGMA synchronous=FULL')
                 db.executescript('BEGIN IMMEDIATE;' + SCHEMA
                     + f'PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version=1; COMMIT;')
@@ -227,11 +232,11 @@ def initialize_connection(path):
         # Recheck after the build. A journal created *after* publication
         # may belong to a legitimate writer on the new database.
         _require_unused(path)
-        _require_same_file(stage, built)
+        require_same_file(stage, built)
         os.link(stage, path)
         published = True
         sync_directory(path.parent)
-        _require_same_file(path, built)
+        require_same_file(path, built)
         opened = connect(path, built)
     except FileExistsError as exc:
         primary = c.LedgerError('IDENTITY_CONFLICT', 'database target exists')
@@ -257,7 +262,7 @@ def initialize_connection(path):
     # The published name must still designate the file we built, including
     # after a concurrent rename during reopen or staging-link removal.
     try:
-        _require_same_file(path, built)
+        require_same_file(path, built)
     except BaseException as exc:
         _close_after_failure(opened, exc)
         if isinstance(exc, OSError):
@@ -295,44 +300,114 @@ def read_error_code(exc):
     return 'INTEGRITY_FAILURE'
 
 
-def publish(path, raw):
-    """Publish one complete new file. A two-file export is not an atomic pair."""
-    target = path_value(path)
-    stage = None
-    primary = None
+class Output:
+    """Retain the checked destination across bundle generation and publication."""
+
+    def __init__(self, path):
+        requested = path_value(path)
+        self.parent = requested.parent
+        try:
+            directory = self.parent.resolve(strict=True)
+            self.identity = directory.stat()
+        except RuntimeError as exc:
+            raise c.LedgerError('INVALID_INPUT', 'output path contains a loop') from exc
+        except OSError as exc:
+            raise c.LedgerError('IO_ERROR', 'output directory unavailable') from exc
+        self.target = directory / requested.name
+        self.published = None
+
+    def check(self):
+        try:
+            if not (os.path.samestat(self.identity, self.parent.stat())
+                    and os.path.samestat(self.identity, self.target.parent.stat())):
+                raise OSError('output directory changed')
+            if self.published is not None:
+                _check_output(self.target, self.published)
+        except OSError as exc:
+            raise c.LedgerError('IO_ERROR', 'output path changed') from exc
+
+
+def _check_output(path, verified):
+    current = path.lstat()
+    if (not os.path.samestat(verified, current) or verified.st_size != current.st_size
+            or verified.st_mtime_ns != current.st_mtime_ns):
+        raise OSError('output changed after verification')
+
+
+@contextmanager
+def _output_stage(fd, name):
+    stage = Path(name)
+    created = os.fstat(fd)
     try:
-        fd, stage = tempfile.mkstemp(prefix='.ledger-b-output-', dir=target.parent)
-        with _closing(os.fdopen(fd, 'w+b')) as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-            stream.seek(0)
-            for offset in range(0, len(raw), 1048576):
-                expected = raw[offset:offset + 1048576]
-                c.require(stream.read(len(expected)) == expected,
-                          'output content verification failed', 'INTEGRITY_FAILURE')
-            c.require(stream.read(1) == b'',
-                      'output length verification failed', 'INTEGRITY_FAILURE')
-        os.link(stage, target)
-        sync_directory(target.parent)
-    except FileExistsError as exc:
-        primary = c.LedgerError('IDENTITY_CONFLICT', 'output target exists')
-        raise primary from exc
-    except OSError as exc:
-        primary = c.LedgerError('IO_ERROR', 'output publication failed')
-        raise primary from exc
-    except BaseException as exc:
-        primary = exc
+        yield stage
+    except BaseException as primary:
+        _remove_stage(stage, primary, created)
         raise
-    finally:
-        if stage is not None:
-            _remove_stage(stage, primary)
+    else:
+        _remove_stage(stage, expected=created)
+
+
+def _write_output(fd, raw):
+    with _closing(os.fdopen(fd, 'w+b', closefd=False)) as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(fd)
+        verified = os.fstat(fd)
+        stream.seek(0)
+        for offset in range(0, len(raw), 1048576):
+            expected = raw[offset:offset + 1048576]
+            c.require(stream.read(len(expected)) == expected,
+                      'output content verification failed', 'INTEGRITY_FAILURE')
+        c.require(stream.read(1) == b'',
+                  'output length verification failed', 'INTEGRITY_FAILURE')
+        return verified
+
+
+@contextmanager
+def _publication(destination, raw):
+    target = destination.target
+    destination.check()
+    try:
+        fd, name = tempfile.mkstemp(prefix='.ledger-b-output-', dir=target.parent)
+        with _descriptor(fd):
+            with _output_stage(fd, name) as stage:
+                verified = _write_output(fd, raw)
+                destination.check()
+                _check_output(stage, verified)
+                os.link(stage, target)
+                destination.published = verified
+                sync_directory(target.parent)
+            destination.check()
+            yield
+            # Recheck actual bytes after the other file and ledger close.
+            # The descriptor is still pinned to the file that we verified.
+            destination.check()
+            for offset in range(0, len(raw), 1048576):
+                part = raw[offset:offset + 1048576]
+                if os.pread(fd, len(part), offset) != part:
+                    raise OSError('published output changed')
+        destination.check()
+    except FileExistsError as exc:
+        raise c.LedgerError('IDENTITY_CONFLICT', 'output target exists') from exc
+    except OSError as exc:
+        raise c.LedgerError('IO_ERROR', 'output publication failed') from exc
+
+
+def publish(path, raw, pending=None):
+    """Publish one file, optionally deferring final verification through a CLI call."""
+    destination = path if isinstance(path, Output) else Output(path)
+    publication = _publication(destination, raw)
+    if pending is None:
+        with publication:
+            pass
+    else:
+        pending.enter_context(publication)
 
 
 def _remove_stage(path, primary=None, expected=None):
     try:
         if expected is not None:
-            _require_same_file(path, expected)
+            require_same_file(path, expected)
         os.unlink(path)
     except BaseException as exc:
         if primary is not None:

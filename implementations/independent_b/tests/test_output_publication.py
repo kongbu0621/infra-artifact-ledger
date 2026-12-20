@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from infra_artifact_ledger import LedgerError, initialize
+from infra_artifact_ledger import LedgerError, initialize, open as open_ledger
 from infra_artifact_ledger import cli, storage
 from test_public_contract import append, create, import_request, wire
 
@@ -30,6 +30,154 @@ class OutputPublicationTests(unittest.TestCase):
         else:
             tokens = ['export', '--db', self.db, '--package', directory/'package', '--descriptor', directory/'descriptor']
         return cli.parser().parse_args(list(map(str, tokens)))
+
+    def test_replaced_output_entries_never_report_success_or_delete_other_files(self):
+        real_sync = os.fsync
+        for phase in ('staged', 'published', 'cleanup', 'modified', 'same-size'):
+            with self.subTest(phase=phase):
+                directory = self.root / phase
+                directory.mkdir()
+                target, saved = directory / 'result', directory / 'saved'
+                replaced = []
+
+                def substitute(fd):
+                    real_sync(fd)
+                    if stat.S_ISDIR(os.fstat(fd).st_mode) != (phase != 'staged'):
+                        return
+                    entry = next(directory.glob('.*')) if phase in ('staged', 'cleanup') else target
+                    if phase not in ('modified', 'same-size'):
+                        entry.rename(saved)
+                    if phase == 'same-size':
+                        info = entry.stat()
+                        entry.write_bytes(b'x' * info.st_size)
+                        os.utime(entry, ns=(info.st_atime_ns, info.st_mtime_ns))
+                    else:
+                        entry.write_bytes(b'other file')
+                    replaced.append(entry)
+
+                with patch.object(os, 'fsync', side_effect=substitute):
+                    with self.assertRaises(LedgerError) as caught:
+                        storage.publish(target, b'expected bytes')
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ('IO_ERROR', 'not_applicable'))
+                self.assertEqual(len(replaced), 1)
+                expected = b'x' * len(b'expected bytes') if phase == 'same-size' else b'other file'
+                self.assertEqual(replaced[0].read_bytes(), expected)
+                if phase == 'staged':
+                    self.assertFalse(target.exists())
+                if phase == 'cleanup':
+                    self.assertEqual(target.read_bytes(), b'expected bytes')
+                if phase not in ('modified', 'same-size'):
+                    self.assertEqual(saved.read_bytes(), b'expected bytes')
+
+    def test_output_wrapper_failure_closes_owned_descriptor_once(self):
+        for failure in (OSError('open'), KeyboardInterrupt('open')):
+            with self.subTest(failure=failure):
+                descriptors = []
+                target = self.root / 'failed'
+
+                def fail(fd, *args, **kwargs):
+                    descriptors.append(fd)
+                    raise failure
+
+                with patch.object(os, 'fdopen', side_effect=fail):
+                    expected = LedgerError if isinstance(failure, OSError) else KeyboardInterrupt
+                    with self.assertRaises(expected) as caught:
+                        storage.publish(target, b'expected bytes')
+                if expected is LedgerError:
+                    self.assertEqual(caught.exception.code, 'IO_ERROR')
+                else:
+                    self.assertIs(caught.exception, failure)
+                self.assertEqual(len(descriptors), 1)
+                try:
+                    os.fstat(descriptors[0])
+                except OSError as error:
+                    self.assertEqual(error.errno, errno.EBADF)
+                else:
+                    os.close(descriptors[0])
+                    self.fail('output file descriptor was left open')
+                self.assertFalse(target.exists())
+                self.assertFalse(list(self.root.glob('.ledger-b-output-*')))
+
+    def test_export_rejects_directory_aliases_of_the_same_file_before_open(self):
+        alias = self.root / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        tokens = ['export', '--db', str(self.db), '--package', str(self.root / 'out'),
+                  '--descriptor', str(alias / 'out')]
+        with patch.object(cli, 'open_ledger', wraps=open_ledger) as opened:
+            with self.assertRaises(LedgerError) as caught:
+                cli.run(cli.parser().parse_args(tokens))
+            self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                             ('INVALID_INPUT', 'not_applicable'))
+            opened.assert_not_called()
+        self.assertFalse((self.root / 'out').exists())
+
+    def test_export_rechecks_both_files_after_ledger_close(self):
+        db = self.root / 'source'
+        initialize(db).close()
+        package, descriptor = self.root / 'package', self.root / 'descriptor'
+        args = ['export', '--db', str(db), '--package', str(package), '--descriptor', str(descriptor)]
+        for target in (package, descriptor):
+            with self.subTest(target=target.name):
+                def opened(path):
+                    ledger = open_ledger(path)
+                    close = ledger.close
+
+                    def replace_after_close():
+                        close()
+                        target.rename(self.root / ('saved-' + target.name))
+                        target.write_bytes(b'other output')
+
+                    ledger.close = replace_after_close
+                    return ledger
+
+                with patch.object(cli, 'open_ledger', side_effect=opened):
+                    with self.assertRaises(LedgerError) as caught:
+                        cli.run(cli.parser().parse_args(args))
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ('IO_ERROR', 'not_applicable'))
+                self.assertEqual(target.read_bytes(), b'other output')
+            package.unlink()
+            descriptor.unlink()
+
+    def test_export_does_not_follow_retargeted_output_or_accept_a_replaced_package(self):
+        sync = os.fsync
+        for phase in ('redirect', 'replace'):
+            with self.subTest(phase=phase):
+                destination = self.root / phase
+                destination.mkdir()
+                link = destination / 'to'
+                link.symlink_to(destination, target_is_directory=True)
+                package = destination / 'bundle'
+                descriptor = link / (self.db.name + '-journal')
+                tokens = ['export', '--db', str(self.db), '--package', str(package),
+                          '--descriptor', str(descriptor)]
+                synced = []
+
+                def change(fd):
+                    sync(fd)
+                    if stat.S_ISDIR(os.fstat(fd).st_mode):
+                        synced.append(fd)
+                        if phase == 'redirect' and len(synced) == 1:
+                            link.unlink()
+                            link.symlink_to(self.root, target_is_directory=True)
+                        if phase == 'replace' and len(synced) == 2:
+                            package.rename(destination / 'saved')
+                            package.write_bytes(b'other package')
+
+                with patch.object(os, 'fsync', side_effect=change):
+                    with self.assertRaises(LedgerError) as caught:
+                        cli.run(cli.parser().parse_args(tokens))
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ('IO_ERROR', 'not_applicable'))
+                self.assertFalse((self.root / (self.db.name + '-journal')).exists())
+                if phase == 'redirect':
+                    self.assertFalse((destination / descriptor.name).exists())
+                else:
+                    self.assertEqual(package.read_bytes(), b'other package')
+                    self.assertTrue(descriptor.exists())
+                with open_ledger(self.db) as ledger:
+                    ledger.verify()
 
     def test_corrupt_staging_file_is_rejected_before_publication(self):
         before = self.db.read_bytes()

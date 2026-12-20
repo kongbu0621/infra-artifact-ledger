@@ -101,6 +101,7 @@ class Ledger:
             started = True
             storage.validate_format(self._db)
             yield
+            storage.require_same_file(self._path, self._identity)
         except BaseException as error:
             try:
                 if started:
@@ -366,6 +367,7 @@ class Ledger:
                     raise
                 for identity in blob_ids:
                     self._blob(identity)
+                storage.require_same_file(self._path, self._identity)
                 self._db.execute('ROLLBACK')
                 started = False
                 return _response(original, True)
@@ -435,6 +437,7 @@ class Ledger:
                 if key not in operations:
                     self._db.execute('INSERT INTO b_operations VALUES (?,?,?,?)', (*key, c.encode(item)))
             response = _response(op, False)
+            storage.require_same_file(self._path, self._identity)
             attempted_commit = True
             self._db.execute('COMMIT')
             committed = True

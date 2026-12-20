@@ -110,6 +110,7 @@ class Ledger:
             self._store.begin()
             try:
                 yield
+                self._store.check_database()
             except BaseException as primary:
                 # Give an interrupted ROLLBACK the same cleanup path on a
                 # failed lookup as on a hit, without replacing the read error.
@@ -391,6 +392,7 @@ class Ledger:
                 # later content corruption or releasing the lock fails.
                 committed = True
                 self._check_replay(request, metadata, supplied, previous)
+                self._store.check_database()
                 self._store.rollback()
                 began = False
                 return self._success(previous, replayed=True)
@@ -417,6 +419,7 @@ class Ledger:
             for historical_record in historical_ops:
                 self._store.insert_operation(historical_record)
             self._store.insert_operation(operation_record)
+            self._store.check_database()
             committing = True
             self._store.commit()
             committed = True

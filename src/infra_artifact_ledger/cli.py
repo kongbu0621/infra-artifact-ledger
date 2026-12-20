@@ -5,6 +5,7 @@ Content files are explicitly named by the caller and published without replace.
 """
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import errno
 import hashlib
 import io
@@ -95,15 +96,49 @@ def _valid_path(value, label):
     return value
 
 
+class _Output:
+    """Bind a new filename to the directory checked before database open."""
+
+    def __init__(self, path):
+        self.requested = Path(_valid_path(path, "output")).absolute()
+        # Resolve the parent only. link() must still reject an occupied leaf,
+        # including a dangling symlink, without writing through it.
+        parent = self.requested.parent.resolve(strict=True)
+        self.path = parent / self.requested.name
+        self.directory = parent.stat()
+        self.published = None
+
+    def check(self):
+        if (not os.path.samestat(self.requested.parent.stat(), self.directory)
+                or not os.path.samestat(self.path.parent.stat(), self.directory)):
+            raise OSError("Output directory changed.")
+        if self.published is not None:
+            _check_output_file(self.path, self.published)
+
+
+def _check_output_file(path, expected):
+    current = os.lstat(path)
+    if (not os.path.samestat(current, expected) or current.st_size != expected.st_size
+            or current.st_mtime_ns != expected.st_mtime_ns):
+        raise OSError("Verified output changed.")
+
+
 def _check_output_paths(database, *outputs):
-    """Reserve SQLite's sidecar names before opening or publishing any file."""
+    """Reserve SQLite names and reject aliases before publishing either file."""
     try:
         database_paths = {Path(database).absolute(), Path(database).resolve()}
         reserved = {Path(str(path) + suffix).resolve()
-                    for path in database_paths for suffix in ("-journal", "-wal", "-shm")}
-        for output in outputs:
-            if Path(output).resolve() in reserved:
+                    for path in database_paths for suffix in ("", "-journal", "-wal", "-shm")}
+        targets = tuple(_Output(value) for value in outputs)
+        seen = set()
+        for output in targets:
+            if output.path.resolve() in reserved:
                 raise LedgerError("INVALID_INPUT", "Output path is reserved for the current SQLite database.")
+            key = output.directory.st_dev, output.directory.st_ino, output.path.name
+            if key in seen:
+                raise LedgerError("INVALID_INPUT", "Package and descriptor outputs must be different paths.")
+            seen.add(key)
+        return targets
     except RuntimeError as error:
         raise LedgerError("INVALID_INPUT", "Output or database path contains a symlink loop.") from error
 
@@ -199,37 +234,73 @@ def _write_input(args):
     return raw, request, transport
 
 
-def _publish(path, content):
-    """Publish one fully written file with a kernel no-clobber operation.
-
-    The temporary file lives in the target directory. link() atomically refuses
-    every existing destination, including dangling symlinks, unlike replace().
-    A publication followed by directory-fsync failure is honestly an IO_ERROR;
-    the caller must inspect outputs, since the link may already exist.
-    """
-    _valid_path(path, "output")
-    destination = Path(path)
-    temporary = None
+@contextmanager
+def _owned(resource, release):
+    """Release once without letting a cleanup fault replace the primary failure."""
     try:
-        fd, temporary = tempfile.mkstemp(prefix=".artifact-ledger-", dir=destination.parent)
-        with os.fdopen(fd, "w+b") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-            stream.seek(0)
-            actual_digest = hashlib.sha256()
-            actual_length = 0
-            while chunk := stream.read(1024 * 1024):
-                actual_digest.update(chunk)
-                actual_length += len(chunk)
-            if actual_length != len(content) or actual_digest.digest() != hashlib.sha256(content).digest():
-                raise LedgerError("INTEGRITY_FAILURE", "Output verification failed before publication.", "not_applicable")
-        os.link(temporary, destination)
-        directory = os.open(destination.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        yield resource
+    except BaseException as primary:
         try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+            release(resource)
+        except BaseException as cleanup:
+            primary.add_note("Output cleanup also failed: " + type(cleanup).__name__)
+        raise
+    else:
+        release(resource)
+
+
+def _write_verified(fd, content):
+    # The original descriptor stays open through link and temporary cleanup.
+    stream = os.fdopen(fd, "w+b", closefd=False)
+    with _owned(stream, lambda file: file.close()):
+        stream.write(content)
+        stream.flush()
+        os.fsync(fd)
+        info = os.fstat(fd)
+        stream.seek(0)
+        digest = hashlib.sha256()
+        length = 0
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+            length += len(chunk)
+        if length != len(content) or digest.digest() != hashlib.sha256(content).digest():
+            raise LedgerError("INTEGRITY_FAILURE", "Output verification failed before publication.", "not_applicable")
+        return info
+
+
+@contextmanager
+def _publication(path, content):
+    """Pin the verified file until all outputs are ready and SQLite has closed."""
+    try:
+        output = path if isinstance(path, _Output) else _Output(path)
+        output.check()
+        fd, temporary = tempfile.mkstemp(prefix=".artifact-ledger-", dir=output.path.parent)
+        with _owned(fd, os.close):
+            identity = os.fstat(fd)
+
+            def remove_stage(name):
+                if not os.path.samestat(os.lstat(name), identity):
+                    raise OSError("Temporary output was replaced.")
+                os.unlink(name)
+
+            with _owned(temporary, remove_stage):
+                verified = _write_verified(fd, content)
+                output.check()
+                _check_output_file(temporary, verified)
+                os.link(temporary, output.path)
+                output.published = verified
+                directory = os.open(output.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                with _owned(directory, os.close):
+                    os.fsync(directory)
+            output.check()
+            yield
+            output.check()
+            # An in-place change need not change length or visible timestamps.
+            for offset in range(0, len(content), 1024 * 1024):
+                chunk = content[offset:offset + 1024 * 1024]
+                if os.pread(fd, len(chunk), offset) != chunk:
+                    raise OSError("Published bytes changed.")
+        output.check()
     except FileExistsError as error:
         raise LedgerError("IO_ERROR", "Output already exists; it was not replaced.", "not_applicable") from error
     except (ValueError, UnicodeError) as error:
@@ -237,14 +308,15 @@ def _publish(path, content):
     except OSError as error:
         raise LedgerError("IO_ERROR", "Output publication failed; inspect the explicitly named outputs before retrying.",
                           "not_applicable") from error
-    finally:
-        if temporary is not None:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                # Cleanup failure cannot turn a successfully published file into
-                # an absent file. Temporary names never enter portable metadata.
-                pass
+
+
+def _publish(path, content, pending=None):
+    publication = _publication(path, content)
+    if pending is not None:
+        pending.enter_context(publication)
+    else:
+        with publication:
+            pass
 
 
 def _ok(data):
@@ -263,7 +335,13 @@ def _committed_error(error, result, request):
 
 
 def _dispatch(args):
+    with ExitStack() as pending:
+        return _dispatch_command(args, pending)
+
+
+def _dispatch_command(args, pending):
     handle = None
+    outputs = ()
     result = None
     request = None
     write_started = False
@@ -278,14 +356,9 @@ def _dispatch(args):
                                limit=MAX_JSON, label="operation request")
             validate_operation_query(query)
         elif args.command == "export":
-            _valid_path(args.package, "package output")
-            _valid_path(args.descriptor, "descriptor output")
-            _check_output_paths(args.db, args.package, args.descriptor)
-            if os.path.abspath(args.package) == os.path.abspath(args.descriptor):
-                raise LedgerError("INVALID_INPUT", "Package and descriptor outputs must be different paths.")
+            outputs = _check_output_paths(args.db, args.package, args.descriptor)
         elif args.command == "read-blob":
-            _valid_path(args.output, "blob output")
-            _check_output_paths(args.db, args.output)
+            outputs = _check_output_paths(args.db, args.output)
         handle = initialize(args.db) if args.command == "init" else open_ledger(args.db)
         if args.command == "init":
             result = _ok({"profile": "bounded-local-v0.1", "storage_schema_version": 1})
@@ -301,7 +374,7 @@ def _dispatch(args):
                                               query["operation_kind"], query["idempotency_key"]))
         elif args.command == "read-blob":
             content = handle.read_blob(args.blob_ref)
-            _publish(args.output, content)
+            _publish(outputs[0], content, pending)
             result = _ok({"blob_ref": args.blob_ref, "byte_length": len(content), "digest": digest_bytes(content)})
         elif args.command == "verify":
             result = _ok(handle.verify())
@@ -309,8 +382,8 @@ def _dispatch(args):
             bundle = handle.export_bundle()
             descriptor = parse_json(bundle["descriptor_utf8"], limit=MAX_DESCRIPTOR, label="export descriptor")
             # Two outputs are intentionally not claimed to be one atomic publish.
-            _publish(args.package, bundle["package_utf8"])
-            _publish(args.descriptor, bundle["descriptor_utf8"])
+            _publish(outputs[0], bundle["package_utf8"], pending)
+            _publish(outputs[1], bundle["descriptor_utf8"], pending)
             result = _ok({"descriptor": descriptor})
         encoded = canonical_bytes(result) + b"\n"
         if len(encoded) > MAX_JSON:

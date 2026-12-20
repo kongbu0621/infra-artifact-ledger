@@ -407,6 +407,94 @@ class StorageBoundaryTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assert_no_staging()
 
+    def test_open_keeps_the_requested_path_bound_through_preflight_and_transactions(self):
+        for parent in (False, True):
+            for timing in ("preflight", "read", "write"):
+                with self.subTest(parent=parent, timing=timing):
+                    root = self.root / f"{parent}-{timing}"
+                    left, right, alias = root / "old", root / "new", root / "current"
+                    left.mkdir(parents=True)
+                    right.mkdir()
+                    for directory in (left, right):
+                        initialize(directory / "db").close()
+                    path = alias / "db" if parent else alias
+
+                    def point_to(directory):
+                        alias.unlink(missing_ok=True)
+                        alias.symlink_to(directory if parent else directory / "db")
+
+                    point_to(left)
+                    if timing == "preflight":
+                        run = subprocess.run
+
+                        def move(*args, **kwargs):
+                            result = run(*args, **kwargs)
+                            point_to(right)
+                            return result
+
+                        with patch.object(subprocess, "run", side_effect=move):
+                            self.assert_error("IO_ERROR", lambda: open_ledger(path).close())
+                    else:
+                        with open_ledger(path) as ledger:
+                            point_to(right)
+                            if timing == "read":
+                                self.assert_error("IO_ERROR", ledger.verify)
+                            else:
+                                with self.assertRaises(LedgerError) as caught:
+                                    ledger.execute(encode(create()))
+                                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                                 ("IO_ERROR", "not_committed"))
+                            point_to(left)
+                            self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+                            self.assertFalse(ledger.execute(encode(create()))["replayed"])
+                    with open_ledger(right / "db") as other:
+                        self.assertEqual(other.verify()["counts"]["artifacts"], 0)
+                    with open_ledger(left / "db") as original:
+                        self.assertEqual(original.verify()["counts"]["artifacts"], int(timing != "preflight"))
+
+    def test_directory_switch_during_transaction_preserves_commit_state(self):
+        for action, state in (("read", "not_applicable"), ("write", "not_committed"), ("replay", "committed")):
+            with self.subTest(action=action):
+                root = self.root / action
+                original, replacement, alias = root / "original", root / "replacement", root / "alias"
+                for directory in (original, replacement):
+                    directory.mkdir(parents=True)
+                    initialize(directory / "db").close()
+                alias.symlink_to(original, target_is_directory=True)
+                with open_ledger(alias / "db") as ledger:
+                    request = encode(create())
+                    first = ledger.execute(request) if action == "replay" else None
+                    db = ledger._store.connection
+                    switched = []
+
+                    def switch(sql):
+                        if not switched and sql.startswith("INSERT" if action == "write" else "SELECT"):
+                            alias.unlink()
+                            alias.symlink_to(replacement, target_is_directory=True)
+                            switched.append(sql)
+
+                    db.set_trace_callback(switch)
+                    try:
+                        with self.assertRaises(LedgerError) as caught:
+                            ledger.verify() if action == "read" else ledger.execute(request)
+                    finally:
+                        db.set_trace_callback(None)
+                    self.assertEqual(len(switched), 1)
+                    error = caught.exception
+                    self.assertEqual((error.code, error.commit_state), ("IO_ERROR", state))
+                    self.assertFalse(db.in_transaction)
+                    alias.unlink()
+                    alias.symlink_to(original, target_is_directory=True)
+                    if first is not None:
+                        self.assertEqual(error.details["result_ref"], first["result_ref"])
+                        self.assertEqual(error.details["recorded_at"], first["recorded_at"])
+                        self.assertEqual(ledger.execute(request), dict(first, replayed=True))
+                    else:
+                        self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+                        self.assertFalse(ledger.execute(request)["replayed"])
+                with open_ledger(replacement / "db") as other:
+                    self.assertEqual(other.verify()["counts"]["artifacts"], 0)
+
     def test_each_transaction_checks_new_sidecars_and_main_file_replacement(self):
         for write in (False, True):
             for suffix, code in (("-wal", "UNSUPPORTED_PROFILE"), ("-shm", "UNSUPPORTED_PROFILE"),

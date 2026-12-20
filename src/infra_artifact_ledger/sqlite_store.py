@@ -120,6 +120,23 @@ def _check_sidecars(path):
         raise LedgerError("UNSUPPORTED_PROFILE" if code == "UNSUPPORTED_FORMAT" else code, message)
 
 
+def _check_database(requested, target, expected):
+    # SQLite uses the resolved filename. Keep the caller's name bound too,
+    # so switching a directory symlink cannot silently route writes to its old DB.
+    if requested != target:
+        try:
+            if requested.resolve(strict=True) != target:
+                raise OSError("The database path now resolves to another location.")
+        except RuntimeError as error:
+            raise OSError("Cannot resolve the database path.") from error
+    _same_file(target, expected)
+
+
+def _check_binding(requested, target, expected):
+    _check_database(requested, target, expected)
+    _check_sidecars(target)
+
+
 def _preflight(path, expected):
     # Even a read-only PRAGMA can start SQLite recovery. A separate process
     # reads just the header without disturbing other handles' POSIX locks.
@@ -147,8 +164,6 @@ def _preflight(path, expected):
         raise LedgerError("UNSUPPORTED_VERSION", "Unknown or incompatible local Ledger format.")
     if not header["delete"]:
         raise LedgerError("UNSUPPORTED_PROFILE", "Only the SQLite DELETE journal profile is supported.")
-    _same_file(path, expected)
-    _check_sidecars(path)
 
 
 def _require_new_target(target):
@@ -227,6 +242,7 @@ class SQLiteStore:
         target = _path(path)
         if create:
             return cls._initialize(target)
+        requested = target
         expected = published_stat
         if expected is None:
             try:
@@ -235,7 +251,9 @@ class SQLiteStore:
                 expected = target.stat(follow_symlinks=False)
             except FileNotFoundError as error:
                 raise LedgerError("NOT_FOUND", "Database path does not exist.") from error
+        binding = requested, target, expected
         _preflight(target, expected)
+        _check_binding(*binding)
         connection = None
         try:
             # URI mode=rw avoids implicitly creating a database after a race.
@@ -243,14 +261,13 @@ class SQLiteStore:
                                          timeout=5.0, isolation_level=None)
             # A first read can roll back a hot journal. Check the published
             # identity again after opening, before SQLite reads any pages.
-            _same_file(target, expected)
-            _check_sidecars(target)
-            store = cls(connection, binding=(target, expected))
+            _check_binding(*binding)
+            store = cls(connection, binding=binding)
             store.execute("PRAGMA foreign_keys=ON")
             store.execute("PRAGMA busy_timeout=5000")
             store.validate_live_format()
             store.execute("PRAGMA synchronous=FULL")
-            _same_file(target, expected)
+            _check_binding(*binding)
             return store
         except BaseException as error:
             if connection is not None:
@@ -349,12 +366,14 @@ class SQLiteStore:
         # A live handle may outlast a file replacement or a schema change.
         # Private builds and already isolated snapshot copies have no binding.
         if self._binding is not None:
-            path, expected = self._binding
-            _same_file(path, expected)
-            _check_sidecars(path)
+            _check_binding(*self._binding)
         self.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         if self._binding is not None:
             self.validate_live_format()
+
+    def check_database(self):
+        if self._binding is not None:
+            _check_database(*self._binding)
 
     def commit(self):
         self.execute("COMMIT")

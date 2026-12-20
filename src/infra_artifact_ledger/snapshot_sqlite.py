@@ -1,55 +1,17 @@
-"""A2 read-only source snapshots and full verification of private copies.
-
-The file can also be executed by a fresh isolated Python interpreter for the
-bounded header inspection. That entry runs before importing Ledger/SQLite:
-opening and closing a raw source fd in its caller could drop POSIX locks owned
-by that caller's existing SQLite connections.
-"""
+"""A2 read-only source snapshots and full verification of private copies."""
 
 import json
 import os
 from pathlib import Path
 import stat
 import sys
-
-
-def _header_result(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                return {"ok": False, "code": "INVALID_INPUT"}
-            raw = os.read(fd, 100)
-            current = os.stat(path, follow_symlinks=False)
-            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-                return {"ok": False, "code": "IO_ERROR"}
-        finally:
-            os.close(fd)
-        if len(raw) != 100 or raw[:16] != b"SQLite format 3\x00":
-            return {"ok": False, "code": "INTEGRITY_FAILURE"}
-        if raw[18:20] != b"\x01\x01":
-            return {"ok": False, "code": "UNSUPPORTED_FORMAT"}
-        return {"ok": True, "device": info.st_dev, "inode": info.st_ino}
-    except FileNotFoundError:
-        return {"ok": False, "code": "NOT_FOUND"}
-    except OSError:
-        return {"ok": False, "code": "IO_ERROR"}
-
-
-if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] != "--source-header":
-        raise SystemExit(2)
-    print(json.dumps(_header_result(sys.argv[2]), separators=(",", ":")))
-    raise SystemExit(0)
-
-
 from contextlib import contextmanager
 import selectors
 import sqlite3
 import subprocess
 
 from ._checkpoints import checkpoint_scope
+from ._sqlite_header import header_result, sidecar_error
 from .errors import LedgerError
 from .service import Ledger
 from .snapshot_common import RecoveryError
@@ -149,25 +111,9 @@ def _mount_bindings(path):
 
 
 def _check_source_sidecars(path, stage):
-    # SQLite can discover a leftover WAL even when the main file's header is
-    # DELETE, then create/update SHM while opening mode=ro. Inspect only names;
-    # never open/close raw source or sidecar fds in the caller's process.
-    for suffix in ("-wal", "-shm"):
-        try:
-            os.stat(str(path) + suffix, follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        raise _failure("UNSUPPORTED_FORMAT", "Source has an unsupported SQLite WAL sidecar.", stage)
-    # A DELETE journal can legitimately appear/disappear during a transaction.
-    # Inspect only its directory entry, without opening it or freezing its
-    # identity. Links or nonregular entries must not reach SQLite: they could
-    # refer to another open database or an unsupported file type.
-    try:
-        journal = os.stat(str(path) + "-journal", follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if not stat.S_ISREG(journal.st_mode) or journal.st_nlink != 1:
-        raise _failure("INTEGRITY_FAILURE", "Source journal must be an ordinary single-link file.", stage)
+    failure = sidecar_error(path)
+    if failure:
+        raise _failure(*failure, stage)
 
 
 def _source_binding(path, budget):
@@ -232,7 +178,8 @@ def _read_header(source, budget):
     completed = False
     try:
         process = subprocess.Popen(
-            [sys.executable, "-I", str(Path(__file__).absolute()), "--source-header", str(source)],
+            [sys.executable, "-I", str(Path(__file__).with_name("_sqlite_header.py").absolute()),
+             "--source-header", str(source)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             close_fds=True,
         )
@@ -400,7 +347,7 @@ def validate_database(path: Path, budget):
         if info.st_size > MAX_DATABASE:
             raise _failure("RESOURCE_LIMIT", "Database exceeds the 1 GiB snapshot limit.", stage)
         _no_sidecars(path, stage)
-        header = _header_result(path)
+        header = header_result(path)
         if not header["ok"]:
             raise _failure(header["code"], "Private database header is not supported.", stage)
         connection = _connect_readonly(path)

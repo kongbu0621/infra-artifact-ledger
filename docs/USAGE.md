@@ -201,7 +201,13 @@ CLI append 总是提供 `--payload-map`；全部复用既有 bytes 时文件内�
 
 当前 Linux CLI 从调用者明确指定的**普通文件**读取请求、payload-map、内容和包；不会把 FIFO、设备或无限输入流当作有界文件读取。read-blob/export 在输出目录创建临时文件，写完并核验后使用同目录 hard link 发布新目标，避免覆盖既有文件；需要支持硬链接的本地文件系统。输出不得使用当前数据库同名的 `-journal`、`-wal`、`-shm` 路径：CLI 在打开数据库和发布任一文件前检查全部输出，包含相对路径与符号链接解析，冲突返回 `INVALID_INPUT/not_applicable`。两个 export 文件仍是两个发布动作，必须配套验证，不能把一个文件成功写出解释为整个包已完成。实际平台边界见兼容表。
 
-Python `initialize` 和 CLI `init` 同样要求支持同目录硬链接及目录 fsync 的本地文件系统：先在私有临时目录内建好完整数据库，再拒覆盖地发布新目标。目标或同名 `-journal`、`-wal`、`-shm` 侧车已存在时拒绝初始化，保留原文件。初始化时按创建时的设备号和 inode 核对临时文件及发布后的目标，重开时在 SQLite 读取前再核对。清理时只移除身份相符的临时库和空目录。临时路径被替换或目录中出现其他文件时会保留现场，须先核实归属。路径检查与文件操作分属不同的系统调用，请使用受控目录。发布后的目录同步、临时清理或重开失败会报告错误，但目标可能已经存在；先用 `open` 核对该目标，不要自动删除后重试初始化。打开既有库会拒绝未知表、触发器、视图及不匹配的约束或索引；不要直接修改 SQLite schema。
+Python `initialize` 和 CLI `init` 同样要求支持同目录硬链接及目录 fsync 的本地文件系统：先在私有临时目录内建好完整数据库，再拒覆盖地发布新目标。目标或同名 `-journal`、`-wal`、`-shm` 侧车已存在时拒绝初始化，保留原文件。初始化时按创建时的设备号和 inode 核对临时文件及发布后的目标，重开时在 SQLite 读取前再核对。清理时只移除身份相符的临时库和空目录。临时路径被替换或目录中出现其他文件时会保留现场，须先核实归属。路径检查与文件操作分属不同的系统调用，请使用受控目录。发布后的目录同步、临时清理或重开失败会报告错误，但目标可能已经存在；先用 `open` 核对该目标，不要自动删除后重试初始化。
+
+打开或初始化后重开本地库时，A 会用当前 Python 解释器运行安装包中的 `_sqlite_header.py`，在 SQLite 首次读取前核对文件身份、文件头中的应用编号、版本和日志模式。子进程只读前 100 字节，避免关闭文件描述符时释放调用进程其他连接的 SQLite 锁。请保留该文件并允许本地启动解释器。启动失败或超过 5 秒会报告 `IO_ERROR`。
+
+A 和独立 B 都要求使用 SQLite 的 DELETE 日志模式。打开时及每次开始读写事务前会核对主文件身份和日志目录项。若发现 `-wal`、`-shm` 或非常规的回滚日志（如符号链接、多硬链接），请保留现场并核实来源。单链接普通 `-journal` 可能属于正在运行或中断的合法写入，由 SQLite 按锁和恢复规则处理。请勿把其他库的日志放在同名位置，文件头检查不能证明回滚日志的归属。
+
+打开时和事务内都检查各自的本地格式，包括表、索引、约束、视图和触发器。不要直接修改 SQLite schema。读操作因格式变化被拒绝时返回 `not_applicable`，写请求在提交前被拒绝并确认未提交时返回 `not_committed`。核实现场后，用原幂等身份查询原结果或重放原请求。
 
 CLI 接入应按以下顺序处理结果：
 
@@ -307,7 +313,7 @@ A1 首个 backend 依赖本机可靠文件系统和单一受信数据域。云�
 
 恢复时分两步核验，分别记录结果。
 
-1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L145-L150) 逐项查下表中的记录，与恢复前独立保存的依据比对。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L195-L198) 读取业务清单，核对原始字节摘要后再解析。依据缺失或任一项不符时，先停止并核对来源，不能用待验副本补出预期值。
+1. 从预期来源打开原库或经核验的恢复副本。用 [`get_record`](../src/infra_artifact_ledger/service.py#L155-L160) 逐项查下表中的记录，与恢复前独立保存的依据比对。用 [`read_blob`](../src/infra_artifact_ledger/service.py#L207-L210) 读取业务清单，核对原始字节摘要后再解析。依据缺失或任一项不符时，先停止并核对来源，不能用待验副本补出预期值。
 2. 在原工作目录不可用的条件下，从独立备份恢复对应外部对象，先核对保管方、对象标识与不可变版本，再核对取回字节的长度和摘要。同路径替换成等长文件、对象丢失或读取被拒时，都不能报告外部文件恢复成功。清单可读与外部对象可取回应分别展示。
 
 | 查找步骤 | 与原始记录比对的内容 |
@@ -400,7 +406,7 @@ PYTHONPATH=src "$LEDGER_BUILD_VENV/bin/python" -m unittest discover -s tests -p 
 | 对应键传入 `b"x"` | `INTEGRITY_FAILURE` | `INTEGRITY_FAILURE` |
 | 对应键传入 `b""` | `COMMITTED`，`replayed=false` | `COMMITTED`，`replayed=true` |
 
-[输入校验](../src/infra_artifact_ledger/service.py#L323-L355)可能在查历史操作前就拒绝本次调用。此时 `not_committed` 只描述这次尝试，原成功记录仍可查到。按[原操作](../src/infra_artifact_ledger/service.py#L163-L184)核对 `idempotency_record.request_fingerprint`，再比对写入回执的 `result_ref` 和 `recorded_at`，并读回空字节。[重放检查](../src/infra_artifact_ledger/service.py#L491-L501)会校验已存内容。响应丢失时仍应保存并重放完整原输入，不能假定首次写入已成功。
+[输入校验](../src/infra_artifact_ledger/service.py#L332-L379)可能在查历史操作前就拒绝本次调用。此时 `not_committed` 只描述这次尝试，原成功记录仍可查到。按[原操作](../src/infra_artifact_ledger/service.py#L175-L196)核对 `idempotency_record.request_fingerprint`，再比对写入回执的 `result_ref` 和 `recorded_at`，并读回空字节。[重放检查](../src/infra_artifact_ledger/service.py#L490-L520)会校验已存内容。响应丢失时仍应保存并重放完整原输入，不能假定首次写入已成功。
 
 **整库恢复和单文件限额应分别验证。** [快照容量用例](../tests/test_snapshot_resources.py#L318-L380)把 6 个 64 MiB 和 1 个单字节载荷分别写入多个版本。整库已验证载荷为 384 MiB + 1 byte。A1 整包导出返回 `RESOURCE_LIMIT`，同一库在 A2 的独立限额内可创建快照、恢复并逐项读回。此例为合成逻辑验证，文件系统分类由测试替身提供，未验证实际存储设备。单 Blob 仍受 64 MiB 限制。外部清单引用的文件仍由保管方单独恢复。
 

@@ -2,7 +2,10 @@
 
 from pathlib import Path
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -403,6 +406,148 @@ class StorageBoundaryTests(unittest.TestCase):
             self.assert_error("INTEGRITY_FAILURE", lambda: initialize(self.path))
         self.assertFalse(self.path.exists())
         self.assert_no_staging()
+
+    def test_each_transaction_checks_new_sidecars_and_main_file_replacement(self):
+        for write in (False, True):
+            for suffix, code in (("-wal", "UNSUPPORTED_PROFILE"), ("-shm", "UNSUPPORTED_PROFILE"),
+                                 ("-journal", "INTEGRITY_FAILURE"), ("", "IO_ERROR")):
+                with self.subTest(write=write, suffix=suffix):
+                    path = self.root / ("db-" + str(write) + suffix + ".sqlite")
+                    saved = self.root / "original"
+                    entry = Path(str(path) + suffix)
+                    with initialize(path) as ledger:
+                        before = path.read_bytes()
+                        if not suffix:
+                            path.rename(saved)
+                            path.write_bytes(before)
+                        elif suffix == "-journal":
+                            entry.symlink_to("missing")
+                        else:
+                            entry.write_bytes(b"x" * 4096)
+                        try:
+                            with self.assertRaises(LedgerError) as caught:
+                                if write:
+                                    ledger.execute(encode(create()))
+                                else:
+                                    ledger.verify()
+                            self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                             (code, "not_committed" if write else "not_applicable"))
+                            self.assertEqual(path.read_bytes(), before)
+                            if suffix == "-journal":
+                                self.assertEqual(os.readlink(entry), "missing")
+                            elif suffix:
+                                self.assertEqual(entry.read_bytes(), b"x" * 4096)
+                        finally:
+                            if suffix:
+                                entry.unlink(missing_ok=True)
+                            else:
+                                saved.replace(path)
+                        self.assertFalse(ledger.execute(encode(create()))["replayed"])
+
+    def test_header_failure_cannot_fall_back_to_sqlite(self):
+        initialize(self.path).close()
+        before = self.path.read_bytes()
+        for failure in (OSError("spawn"), subprocess.TimeoutExpired("header", 5),
+                        subprocess.CalledProcessError(1, "header"), None):
+            with self.subTest(failure=failure):
+                with patch.object(subprocess, "run", side_effect=failure,
+                                  return_value=subprocess.CompletedProcess([], 0, b"{}")), \
+                        patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                    self.assert_error("IO_ERROR", lambda: open_ledger(self.path).close())
+                    connect.assert_not_called()
+                self.assertEqual(self.path.read_bytes(), before)
+        with open_ledger(self.path) as ledger:
+            self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+
+    def test_open_preserves_foreign_hot_journal_and_recovers_own(self):
+        for own in (False, True):
+            with self.subTest(own=own):
+                path = self.root / ("own" if own else "foreign")
+                if own:
+                    initialize(path).close()
+                else:
+                    with sqlite3.connect(path) as db:
+                        db.execute("CREATE TABLE ledger_format(profile TEXT)")
+                        db.execute("INSERT INTO ledger_format VALUES ('foreign')")
+                    db.close()
+                stable = path.read_bytes()
+                child = subprocess.run([sys.executable, "-IB", "-c", """
+import os, signal, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE ledger_format SET profile=zeroblob(100000)")
+os.kill(os.getpid(), signal.SIGKILL)
+""", path], timeout=10)
+                self.assertEqual(child.returncode, -signal.SIGKILL)
+                journal = self.root / (path.name + "-journal")
+                image, hot = path.read_bytes(), journal.read_bytes()
+                self.assertNotEqual(image, stable)
+                self.assertEqual(hot[:8], bytes.fromhex("d9d505f920a163d7"))
+                if own:
+                    with open_ledger(path) as ledger:
+                        self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+                    self.assertEqual(path.read_bytes(), stable)
+                    self.assertFalse(journal.exists())
+                else:
+                    self.assert_error("UNSUPPORTED_VERSION", lambda: open_ledger(path))
+                    self.assertTrue(journal.exists(), "foreign hot journal was consumed")
+                    self.assertEqual((path.read_bytes(), journal.read_bytes()), (image, hot))
+
+    def test_open_rejects_wal_before_implicit_checkpoint(self):
+        initialize(self.path).close()
+        subprocess.run([sys.executable, "-IB", "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("UPDATE ledger_format SET version=2")
+os._exit(0)
+""", self.path], check=True, timeout=10)
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        self.assertGreater(len(before[self.path.name + "-wal"]), 32)
+        self.assert_error("UNSUPPORTED_PROFILE", lambda: open_ledger(self.path).close())
+        self.assertEqual({p.name: p.read_bytes() for p in self.root.iterdir()}, before)
+
+    def test_open_checks_sidecars_before_and_after_sqlite_connect(self):
+        initialize(self.path).close()
+        connect = sqlite3.connect
+        for suffix, code in (("-wal", "UNSUPPORTED_PROFILE"), ("-shm", "UNSUPPORTED_PROFILE"),
+                             ("-journal", "INTEGRITY_FAILURE")):
+            for late in (False, True):
+                with self.subTest(suffix=suffix, late=late):
+                    sidecar = self.root / (self.path.name + suffix)
+                    def attach(*args, **kwargs):
+                        db = connect(*args, **kwargs)
+                        if late:
+                            sidecar.symlink_to("missing")
+                        return db
+                    if not late:
+                        sidecar.symlink_to("missing")
+                    try:
+                        with patch.object(sqlite3, "connect", side_effect=attach) as opened:
+                            self.assert_error(code, lambda: open_ledger(self.path).close())
+                            self.assertEqual(opened.call_count, int(late))
+                        self.assertEqual(os.readlink(sidecar), "missing")
+                    finally:
+                        sidecar.unlink(missing_ok=True)
+
+    def test_write_rechecks_format_under_lock_before_inserting(self):
+        with initialize(self.path) as ledger:
+            db = sqlite3.connect(self.path, isolation_level=None)
+            try:
+                db.execute("CREATE TRIGGER skip BEFORE INSERT ON operations BEGIN SELECT RAISE(IGNORE); END")
+                with self.assertRaises(LedgerError) as failure:
+                    ledger.execute(encode(create()))
+                self.assertEqual((failure.exception.code, failure.exception.commit_state),
+                                 ("UNSUPPORTED_VERSION", "not_committed"))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM records").fetchone(), (0,))
+                db.execute("DROP TRIGGER skip")
+            finally:
+                db.close()
+            first = ledger.execute(encode(create()))
+            self.assertFalse(first["replayed"])
+        with open_ledger(self.path) as ledger:
+            self.assertEqual(ledger.execute(encode(create())), dict(first, replayed=True))
 
     def test_foreign_schema_objects_and_missing_constraints_are_rejected(self):
         mutations = {

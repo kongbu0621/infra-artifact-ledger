@@ -45,8 +45,10 @@ def _identity_details(op):
 
 
 class Ledger:
-    def __init__(self, connection):
+    def __init__(self, connection, path, identity):
         self._db = connection
+        self._path = path
+        self._identity = identity
 
     def close(self):
         try:
@@ -92,10 +94,12 @@ class Ledger:
     def _view(self):
         # BEGIN can take effect before an exception reaches the caller. Include
         # that attempt in cleanup, but never roll back a preexisting transaction.
+        storage.check_binding(self._path, self._identity)
         started = not self._db.in_transaction
         try:
             self._db.execute('BEGIN')
             started = True
+            storage.validate_format(self._db)
             yield
         except BaseException as error:
             try:
@@ -326,9 +330,12 @@ class Ledger:
             # Include BEGIN acknowledgement failures in cleanup, without
             # claiming a transaction already active on this handle. Reading
             # the state first also rejects a closed handle before any attempt.
+            storage.check_binding(self._path, self._identity)
             started = not self._db.in_transaction
             self._db.execute('BEGIN IMMEDIATE')
             started = True
+            # Validate the actual persistent schema while holding the writer lock.
+            storage.validate_format(self._db)
             original = self._operation(triple)
             if original is not None:
                 c.require(original['request_fingerprint'] == fingerprint,
@@ -534,8 +541,8 @@ def _history(objects, artifact_id, artifact):
 
 
 def initialize(path):
-    return Ledger(storage.initialize_connection(path))
+    return Ledger(*storage.initialize_connection(path))
 
 
 def open(path):
-    return Ledger(storage.open_connection(path))
+    return Ledger(*storage.open_connection(path))

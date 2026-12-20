@@ -14,7 +14,8 @@
 |---|---|
 | `src/infra_artifact_ledger/recovery.py` | 五个公共函数与RecoveryError |
 | `src/infra_artifact_ledger/snapshot_format.py` | manifest/marker、严格解析、精确字节与预算 |
-| `src/infra_artifact_ledger/snapshot_sqlite.py` | 独立解释器源头预检的私有入口、只读T0、backup、本地副本校验与恢复 |
+| `src/infra_artifact_ledger/_sqlite_header.py` | 独立解释器检查文件头的私有入口，A1 打开和 A2 源库预检共用文件读取及日志目录项检查 |
+| `src/infra_artifact_ledger/snapshot_sqlite.py` | A2 源库预检、只读 T0、backup、本地副本校验与恢复 |
 | `src/infra_artifact_ledger/snapshot_storage.py` | mountinfo/fd、mounted-posix-v1、复制、发布 |
 | `src/infra_artifact_ledger/cli.py` | 新snapshot子命令，旧命令合同保持 |
 | `sqlite_store.py` / `service.py` | 必要的内部验证/拒覆盖helper提取，不改A1可观察行为 |

@@ -1,5 +1,6 @@
 """Independent B's physical format. This is deliberately not A's SQLite schema."""
 from contextlib import contextmanager
+from functools import lru_cache
 import os
 from pathlib import Path
 import sqlite3
@@ -86,7 +87,50 @@ def _check_header(path, expected):
               and int.from_bytes(header[68:72], 'big') == APPLICATION_ID
               and int.from_bytes(header[60:64], 'big') == 1,
               'not an independent B database; use portable import', 'UNSUPPORTED_VERSION')
+    c.require(header[18:20] == b'\x01\x01', 'unsupported journal mode', 'UNSUPPORTED_PROFILE')
+    _check_sidecars(path)
     return info
+
+
+def _check_sidecars(path):
+    # A DELETE database can have a live rollback journal. Check only the
+    # directory entry, leaving recovery and concurrent writers to SQLite.
+    for suffix in ('-wal', '-shm', '-journal'):
+        try:
+            info = os.lstat(str(path) + suffix)
+        except FileNotFoundError:
+            continue
+        c.require(suffix == '-journal', 'unexpected WAL sidecar', 'UNSUPPORTED_PROFILE')
+        c.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                  'invalid rollback journal', 'INTEGRITY_FAILURE')
+
+
+def check_binding(path, expected):
+    _require_same_file(path, expected)
+    _check_sidecars(path)
+
+
+def _layout(db):
+    return tuple(db.execute('SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY type,name'))
+
+
+@lru_cache(maxsize=1)
+def _expected_schema():
+    # Include SQLite's automatic indexes and the exact B table constraints.
+    with _closing(sqlite3.connect(':memory:')) as reference:
+        reference.executescript(SCHEMA)
+        return _layout(reference)
+
+
+def validate_format(db):
+    c.require(db.execute('PRAGMA application_id').fetchone()[0] == APPLICATION_ID
+              and db.execute('PRAGMA user_version').fetchone()[0] == 1,
+              'not an independent B database; use portable import', 'UNSUPPORTED_VERSION')
+    c.require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',),
+              'unsupported journal mode', 'UNSUPPORTED_PROFILE')
+    c.require(_layout(db) == _expected_schema(), 'unknown B schema', 'UNSUPPORTED_VERSION')
+    c.require(db.execute('SELECT name FROM b_format').fetchall() == [('independent-b-v1',)],
+              'B format marker', 'UNSUPPORTED_VERSION')
 
 
 def connect(path, expected=None):
@@ -97,14 +141,10 @@ def connect(path, expected=None):
                          uri=True, isolation_level=None, timeout=5.0)
     try:
         db.text_factory = decode_text
-        _require_same_file(path, info)
+        check_binding(path, info)
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA trusted_schema=OFF')
-        c.require(db.execute('PRAGMA application_id').fetchone()[0] == APPLICATION_ID
-                  and db.execute('PRAGMA user_version').fetchone()[0] == 1,
-                  'not an independent B database; use portable import', 'UNSUPPORTED_VERSION')
-        c.require(db.execute('SELECT name FROM b_format').fetchall() == [('independent-b-v1',)],
-                  'B format marker', 'UNSUPPORTED_VERSION')
+        validate_format(db)
         _require_same_file(path, info)
         return db
     except BaseException as exc:
@@ -224,13 +264,14 @@ def initialize_connection(path):
             raise c.LedgerError('IO_ERROR', 'published database changed',
                                 details={'target_published': True}) from exc
         raise
-    return opened
+    return opened, path, built
 
 
 def open_connection(path):
     path = path_value(path)
     try:
-        return connect(path)
+        info = path.lstat()
+        return connect(path, info), path, info
     except FileNotFoundError as exc:
         raise c.LedgerError('NOT_FOUND', 'database does not exist') from exc
     except sqlite3.DatabaseError as exc:

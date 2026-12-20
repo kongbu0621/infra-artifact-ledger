@@ -5,15 +5,19 @@ named methods. These ordinary internal boundaries also let the test suite
 exercise failures without adding any environment-controlled product hooks.
 """
 
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from functools import lru_cache
 
 from .errors import LedgerError
 from ._checkpoints import checkpoint
+from ._sqlite_header import sidecar_error
 from .fingerprint import canonical_bytes
 from .records import KINDS, PROFILE, empty_metadata
 from .validation import MAX_JSON, parse_json
@@ -106,7 +110,45 @@ def _fsync_directory(path):
 def _same_file(path, expected):
     current = path.stat(follow_symlinks=False)
     if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
-        raise LedgerError("IO_ERROR", "The database path was replaced during initialization.")
+        raise LedgerError("IO_ERROR", "The database path no longer identifies the original file.")
+
+
+def _check_sidecars(path):
+    failure = sidecar_error(path)
+    if failure:
+        code, message = failure
+        raise LedgerError("UNSUPPORTED_PROFILE" if code == "UNSUPPORTED_FORMAT" else code, message)
+
+
+def _preflight(path, expected):
+    # Even a read-only PRAGMA can start SQLite recovery. A separate process
+    # reads just the header without disturbing other handles' POSIX locks.
+    if not sys.executable:
+        raise OSError("No interpreter for database header inspection.")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-ISB", Path(__file__).with_name("_sqlite_header.py"),
+             "--ledger-header", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=True, timeout=5)
+        header = json.loads(result.stdout)
+    except (subprocess.SubprocessError, ValueError) as error:
+        raise OSError("Database header inspection failed.") from error
+    if not isinstance(header, dict):
+        raise OSError("Invalid database inspection result.")
+    if header.get("ok") is False and header.get("code") in (
+            "IO_ERROR", "INVALID_INPUT", "NOT_FOUND", "INTEGRITY_FAILURE", "UNSUPPORTED_VERSION"):
+        raise LedgerError(header["code"], "Cannot read the existing Ledger header.")
+    if (header.get("ok") is not True or type(header.get("delete")) is not bool
+            or not all(type(header.get(key)) is int for key in ("device", "inode", "application", "version"))):
+        raise OSError("Incomplete database inspection result.")
+    if (header["device"], header["inode"]) != (expected.st_dev, expected.st_ino):
+        raise OSError("Database changed during header inspection.")
+    if header["application"] != APPLICATION_ID or header["version"] != SCHEMA_VERSION:
+        raise LedgerError("UNSUPPORTED_VERSION", "Unknown or incompatible local Ledger format.")
+    if not header["delete"]:
+        raise LedgerError("UNSUPPORTED_PROFILE", "Only the SQLite DELETE journal profile is supported.")
+    _same_file(path, expected)
+    _check_sidecars(path)
 
 
 def _require_new_target(target):
@@ -174,7 +216,8 @@ def _sql_text(raw):
 class SQLiteStore:
     """One handle owns one thread-bound, explicitly controlled connection."""
 
-    def __init__(self, connection):
+    def __init__(self, connection, *, binding=None):
+        self._binding = binding
         self.connection = connection
         self.connection.text_factory = _sql_text
         self.closed = False
@@ -184,8 +227,15 @@ class SQLiteStore:
         target = _path(path)
         if create:
             return cls._initialize(target)
-        if not target.exists():
-            raise LedgerError("NOT_FOUND", "Database path does not exist.")
+        expected = published_stat
+        if expected is None:
+            try:
+                # SQLite looks up recovery files beside the resolved main file.
+                target = target.resolve(strict=True)
+                expected = target.stat(follow_symlinks=False)
+            except FileNotFoundError as error:
+                raise LedgerError("NOT_FOUND", "Database path does not exist.") from error
+        _preflight(target, expected)
         connection = None
         try:
             # URI mode=rw avoids implicitly creating a database after a race.
@@ -193,16 +243,14 @@ class SQLiteStore:
                                          timeout=5.0, isolation_level=None)
             # A first read can roll back a hot journal. Check the published
             # identity again after opening, before SQLite reads any pages.
-            if published_stat is not None:
-                _same_file(target, published_stat)
-            store = cls(connection)
+            _same_file(target, expected)
+            _check_sidecars(target)
+            store = cls(connection, binding=(target, expected))
             store.execute("PRAGMA foreign_keys=ON")
             store.execute("PRAGMA busy_timeout=5000")
-            store._validate_format()
-            # Do not silently change a caller's incompatible live DB mode.
-            if store.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
-                raise LedgerError("UNSUPPORTED_PROFILE", "Database journal mode is not the supported DELETE profile.")
+            store.validate_live_format()
             store.execute("PRAGMA synchronous=FULL")
+            _same_file(target, expected)
             return store
         except BaseException as error:
             if connection is not None:
@@ -262,6 +310,11 @@ class SQLiteStore:
             raise
         return result
 
+    def validate_live_format(self):
+        self._validate_format()
+        if self.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
+            raise LedgerError("UNSUPPORTED_PROFILE", "Database journal mode is not the supported DELETE profile.")
+
     def _validate_format(self):
         try:
             version = self.execute("PRAGMA user_version").fetchone()[0]
@@ -293,7 +346,15 @@ class SQLiteStore:
         return self.connection.execute(sql, parameters)
 
     def begin(self, write=False):
+        # A live handle may outlast a file replacement or a schema change.
+        # Private builds and already isolated snapshot copies have no binding.
+        if self._binding is not None:
+            path, expected = self._binding
+            _same_file(path, expected)
+            _check_sidecars(path)
         self.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        if self._binding is not None:
+            self.validate_live_format()
 
     def commit(self):
         self.execute("COMMIT")

@@ -1,8 +1,10 @@
 """B opens/initializes/publishes without losing primary failures or handles."""
+from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -226,6 +228,109 @@ class StorageCleanupTests(unittest.TestCase):
                 if path.exists():
                     with open_ledger(path) as ledger:
                         self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
+
+    def test_each_transaction_checks_new_sidecars_and_main_file_replacement(self):
+        for write in (False, True):
+            for suffix, code in (('-wal', 'UNSUPPORTED_PROFILE'), ('-shm', 'UNSUPPORTED_PROFILE'),
+                                 ('-journal', 'INTEGRITY_FAILURE'), ('', 'IO_ERROR')):
+                with self.subTest(write=write, suffix=suffix):
+                    path = self.root / ('db-' + str(write) + suffix + '.sqlite')
+                    saved = self.root / 'original'
+                    entry = Path(str(path) + suffix)
+                    with initialize(path) as ledger:
+                        before = path.read_bytes()
+                        if not suffix:
+                            path.rename(saved)
+                            path.write_bytes(before)
+                        elif suffix == '-journal':
+                            entry.symlink_to('missing')
+                        else:
+                            entry.write_bytes(b'x' * 4096)
+                        try:
+                            with self.assertRaises(LedgerError) as caught:
+                                if write:
+                                    ledger.execute(wire(create()))
+                                else:
+                                    ledger.verify()
+                            self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                             (code, 'not_committed' if write else 'not_applicable'))
+                            self.assertEqual(path.read_bytes(), before)
+                            if suffix == '-journal':
+                                self.assertEqual(os.readlink(entry), 'missing')
+                            elif suffix:
+                                self.assertEqual(entry.read_bytes(), b'x' * 4096)
+                        finally:
+                            if suffix:
+                                entry.unlink(missing_ok=True)
+                            else:
+                                saved.replace(path)
+                        self.assertFalse(ledger.execute(wire(create()))['replayed'])
+
+    def test_open_rejects_wal_and_preserves_database_and_sidecars(self):
+        for mode in ('clean', 'pending', '-wal', '-shm'):
+            with self.subTest(mode=mode):
+                path = self.root / ('db' + mode)
+                initialize(path).close()
+                if mode == 'clean':
+                    with closing(sqlite3.connect(path)) as db:
+                        self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+                elif mode == 'pending':
+                    subprocess.run([sys.executable, '-IB', '-c', """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("CREATE TABLE additional(x)")
+os._exit(0)
+""", path], check=True, timeout=10)
+                    self.assertGreater(Path(str(path) + '-wal').stat().st_size, 32)
+                else:
+                    Path(str(path) + mode).touch()
+                before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+                with self.assertRaises(LedgerError) as error:
+                    open_ledger(path).close()
+                self.assertEqual((error.exception.code, error.exception.commit_state),
+                                 ('UNSUPPORTED_PROFILE', 'not_applicable'))
+                self.assertEqual({p.name: p.read_bytes() for p in self.root.iterdir()}, before)
+
+    def test_format_marker_alone_cannot_authorize_a_different_schema(self):
+        for name, sql in {
+            'missing': 'DROP TABLE b_operations',
+            'no_primary_key': ('DROP TABLE b_operations; CREATE TABLE b_operations '
+                               '(scope TEXT NOT NULL, kind TEXT NOT NULL, request_key TEXT NOT NULL, '
+                               'document BLOB NOT NULL)'),
+            'index': 'CREATE INDEX extra ON b_objects(kind)',
+            'view': 'CREATE VIEW extra AS SELECT * FROM b_operations',
+            'trigger': 'CREATE TRIGGER skip BEFORE INSERT ON b_operations BEGIN SELECT RAISE(IGNORE); END',
+        }.items():
+            with self.subTest(name=name):
+                path = self.root / name
+                initialize(path).close()
+                with closing(sqlite3.connect(path)) as other:
+                    other.executescript(sql)
+                image = path.read_bytes()
+                with self.assertRaises(LedgerError) as error:
+                    open_ledger(path).close()
+                self.assertEqual((error.exception.code, error.exception.commit_state),
+                                 ('UNSUPPORTED_VERSION', 'not_applicable'))
+                self.assertEqual(path.read_bytes(), image)
+
+    def test_open_handle_cannot_commit_without_a_receipt_after_schema_change(self):
+        path = self.root / 'active'
+        with initialize(path) as ledger, closing(sqlite3.connect(path, isolation_level=None)) as other:
+            other.execute('CREATE TRIGGER skip BEFORE INSERT ON b_operations BEGIN SELECT RAISE(IGNORE); END')
+            with self.assertRaises(LedgerError) as error:
+                ledger.execute(wire(create()))
+            self.assertEqual((error.exception.code, error.exception.commit_state),
+                             ('UNSUPPORTED_VERSION', 'not_committed'))
+            for table in ('b_objects', 'b_operations'):
+                self.assertEqual(other.execute(f'SELECT count(*) FROM {table}').fetchone(), (0,))
+            other.execute('DROP TRIGGER skip')
+            result = ledger.execute(wire(create()))
+            self.assertFalse(result['replayed'])
+        with open_ledger(path) as ledger:
+            self.assertEqual(ledger.execute(wire(create())), dict(result, replayed=True))
+            op = ledger.get_operation('demo:scope', 'create_artifact', 'create')
+            self.assertEqual(op['idempotency_record']['result_ref'], result['result_ref'])
 
     def test_header_inspection_failure_never_falls_back_to_sqlite(self):
         path = self.root / 'original'

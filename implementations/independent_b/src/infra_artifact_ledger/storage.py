@@ -1,5 +1,5 @@
 """Independent B's physical format. This is deliberately not A's SQLite schema."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -186,9 +186,19 @@ def _descriptor(fd):
         os.close(fd)
 
 
-def sync_directory(path):
-    with _descriptor(os.open(path, os.O_RDONLY | os.O_DIRECTORY)) as fd:
-        os.fsync(fd)
+def sync_directory(fd):
+    os.fsync(fd)
+
+
+@contextmanager
+def _link_from_fd(source_fd, target, expected_parent):
+    # linkat follows only our held procfs descriptor. The destination is
+    # one new name relative to the directory whose identity was checked.
+    with _descriptor(os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)) as directory:
+        if not os.path.samestat(expected_parent, os.fstat(directory)):
+            raise OSError('publication directory changed')
+        os.link(f'/proc/self/fd/{source_fd}', target.name, dst_dir_fd=directory, follow_symlinks=True)
+        yield directory
 
 
 def _require_unused(path):
@@ -210,32 +220,39 @@ def initialize_connection(path):
     primary = None
     try:
         _require_unused(path)
-        # Keep the original descriptor through the build. Reopening the
-        # staging name for fsync could silently adopt another database.
-        with _closing(tempfile.NamedTemporaryFile(
-                prefix='.ledger-b-', dir=path.parent, delete=False)) as source:
-            built = os.fstat(source.fileno())
-            stage = Path(source.name)
-            require_same_file(stage, built)
-            db = sqlite3.connect(stage.as_uri() + '?mode=rw', uri=True, isolation_level=None)
-            try:
+        parent = path.parent.resolve(strict=True)
+        identity = parent.stat()
+        with ExitStack() as pins:
+            # Keep the original descriptor through the build. Reopening the
+            # staging name for fsync could silently adopt another database.
+            with _closing(tempfile.NamedTemporaryFile(
+                    prefix='.ledger-b-', dir=parent, delete=False)) as source:
+                built = os.fstat(source.fileno())
+                stage = Path(source.name)
                 require_same_file(stage, built)
-                db.execute('PRAGMA synchronous=FULL')
-                db.executescript('BEGIN IMMEDIATE;' + SCHEMA
-                    + f'PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version=1; COMMIT;')
-            except BaseException as exc:
-                _close_after_failure(db, exc)
-                raise
-            else:
-                db.close()
-            os.fsync(source.fileno())
-        # Recheck after the build. A journal created *after* publication
-        # may belong to a legitimate writer on the new database.
-        _require_unused(path)
-        require_same_file(stage, built)
-        os.link(stage, path)
-        published = True
-        sync_directory(path.parent)
+                db = sqlite3.connect(stage.as_uri() + '?mode=rw', uri=True, isolation_level=None)
+                try:
+                    require_same_file(stage, built)
+                    db.execute('PRAGMA synchronous=FULL')
+                    db.executescript('BEGIN IMMEDIATE;' + SCHEMA
+                        + f'PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version=1; COMMIT;')
+                except BaseException as exc:
+                    _close_after_failure(db, exc)
+                    raise
+                else:
+                    db.close()
+                fd = source.fileno()
+                os.fsync(fd)
+                # Pin the built file even after closing the writable stream.
+                # O_PATH avoids closing a normal SQLite file after publication.
+                pin = pins.enter_context(_descriptor(os.open(f'/proc/self/fd/{fd}', os.O_PATH)))
+            # Recheck after the build. A journal created *after* publication
+            # may belong to a legitimate writer on the new database.
+            _require_unused(path)
+            require_same_file(stage, built)
+            with _link_from_fd(pin, path, identity) as directory:
+                published = True
+                sync_directory(directory)
         require_same_file(path, built)
         opened = connect(path, built)
     except FileExistsError as exc:
@@ -314,16 +331,24 @@ class Output:
         except OSError as exc:
             raise c.LedgerError('IO_ERROR', 'output directory unavailable') from exc
         self.target = directory / requested.name
+        self.source = None
         self.published = None
 
     def check(self):
         try:
+            if self.source is not None:
+                requested, selected, original = self.source
+                if requested.resolve(strict=True) != selected:
+                    raise OSError('database location changed')
+                require_same_file(selected, original)
             if not (os.path.samestat(self.identity, self.parent.stat())
                     and os.path.samestat(self.identity, self.target.parent.stat())):
                 raise OSError('output directory changed')
             if self.published is not None:
-                _check_output(self.target, self.published)
-        except OSError as exc:
+                verified, changed_ns = self.published
+                if _check_output(self.target, verified).st_ctime_ns != changed_ns:
+                    raise OSError('published output changed')
+        except (OSError, RuntimeError) as exc:
             raise c.LedgerError('IO_ERROR', 'output path changed') from exc
 
 
@@ -332,6 +357,7 @@ def _check_output(path, verified):
     if (not os.path.samestat(verified, current) or verified.st_size != current.st_size
             or verified.st_mtime_ns != current.st_mtime_ns):
         raise OSError('output changed after verification')
+    return current
 
 
 @contextmanager
@@ -374,9 +400,10 @@ def _publication(destination, raw):
                 verified = _write_output(fd, raw)
                 destination.check()
                 _check_output(stage, verified)
-                os.link(stage, target)
-                destination.published = verified
-                sync_directory(target.parent)
+                with _link_from_fd(fd, target, destination.identity) as directory:
+                    sync_directory(directory)
+            # Creating and removing hard links legitimately changes ctime.
+            destination.published = verified, os.fstat(fd).st_ctime_ns
             destination.check()
             yield
             # Recheck actual bytes after the other file and ledger close.

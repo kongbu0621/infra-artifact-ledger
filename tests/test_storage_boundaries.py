@@ -50,12 +50,12 @@ class StorageBoundaryTests(unittest.TestCase):
         real_link = os.link
         captured = {}
 
-        def competitor(source, target):
+        def competitor(source, target, **options):
             # Initialization has already built its own complete database, but
             # a different file reaches the public target before publication.
-            self.unrelated_database(target)
-            captured["bytes"] = Path(target).read_bytes()
-            return real_link(source, target)
+            self.unrelated_database(self.path)
+            captured["bytes"] = self.path.read_bytes()
+            return real_link(source, target, **options)
 
         with patch.object(sqlite_store.os, "link", side_effect=competitor):
             self.assert_error("IDENTITY_CONFLICT", lambda: initialize(self.path))
@@ -343,9 +343,9 @@ class StorageBoundaryTests(unittest.TestCase):
         real_link = os.link
         cleanup = Path.rmdir
 
-        def competitor(source, target):
-            Path(target).write_bytes(b"other owner's file")
-            return real_link(source, target)
+        def competitor(source, target, **options):
+            self.path.write_bytes(b"other owner's file")
+            return real_link(source, target, **options)
 
         def cleanup_then_fail(temporary):
             cleanup(temporary)
@@ -451,6 +451,37 @@ class StorageBoundaryTests(unittest.TestCase):
                         self.assertEqual(other.verify()["counts"]["artifacts"], 0)
                     with open_ledger(left / "db") as original:
                         self.assertEqual(original.verify()["counts"]["artifacts"], int(timing != "preflight"))
+
+    def test_initialization_links_the_built_database_not_a_replacement(self):
+        link = os.link
+        for keep in (True, False):
+            with self.subTest(keep=keep):
+                root = self.root / str(keep)
+                root.mkdir()
+                target, saved = root / "db", root / "saved"
+                replaced = []
+
+                def switch(src, dst, **options):
+                    stage, = root.glob(".artifact-ledger-init-*/ledger.sqlite")
+                    if keep:
+                        stage.rename(saved)
+                    else:
+                        stage.unlink()
+                    stage.write_bytes(b"other file")
+                    replaced.append(stage)
+                    return link(src, dst, **options)
+
+                with patch.object(os, "link", side_effect=switch):
+                    with self.assertRaises(LedgerError) as caught:
+                        initialize(target).close()
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ("IO_ERROR", "not_applicable"))
+                self.assertEqual(replaced[0].read_bytes(), b"other file")
+                self.assertEqual(target.exists(), keep)
+                if keep:
+                    self.assertTrue(target.samefile(saved))
+                    with open_ledger(target) as ledger:
+                        self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
 
     def test_directory_switch_during_transaction_preserves_commit_state(self):
         for action, state in (("read", "not_applicable"), ("write", "not_committed"), ("replay", "committed")):

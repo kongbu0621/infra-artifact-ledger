@@ -7,7 +7,7 @@ exercise failures without adding any environment-controlled product hooks.
 
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -17,6 +17,7 @@ from functools import lru_cache
 
 from .errors import LedgerError
 from ._checkpoints import checkpoint
+from ._publication import link_file, owned
 from ._sqlite_header import sidecar_error
 from .fingerprint import canonical_bytes
 from .records import KINDS, PROFILE, empty_metadata
@@ -61,12 +62,14 @@ def _staged_database(parent):
     staged = directory / "ledger.sqlite"
     identity = primary = None
     try:
-        fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            identity = os.fstat(fd)
-        finally:
-            os.close(fd)
-        yield staged, identity
+        with ExitStack() as pins:
+            fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with owned(fd, os.close):
+                identity = os.fstat(fd)
+                # Keep a path-only reference. Closing a regular raw descriptor
+                # after publication could release another SQLite handle's locks.
+                pin = pins.enter_context(owned(os.open(f"/proc/self/fd/{fd}", os.O_PATH), os.close))
+            yield staged, identity, pin
     except BaseException as error:
         primary = error
         raise
@@ -99,12 +102,8 @@ def _expected_layout():
     return result
 
 
-def _fsync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def _fsync_directory(fd):
+    os.fsync(fd)
 
 
 def _same_file(path, expected):
@@ -279,7 +278,9 @@ class SQLiteStore:
         # Build in an owned directory on the same filesystem. No SQLite
         # initialization statement ever runs against the public target path.
         _require_new_target(target)
-        with _staged_database(target.parent) as (staged, published_stat):
+        parent = target.parent.resolve(strict=True)
+        directory = parent.stat()
+        with _staged_database(parent) as (staged, published_stat, pin):
             connection = sqlite3.connect(staged.as_uri() + "?mode=rw", uri=True,
                                          timeout=5.0, isolation_level=None)
             try:
@@ -311,13 +312,12 @@ class SQLiteStore:
             _require_new_target(target)
             _same_file(staged, published_stat)
             try:
-                os.link(staged, target)
+                with link_file(pin, target, directory) as fd:
+                    # Publication has happened. Never delete a public target as
+                    # cleanup, even if directory sync or reopening now fails.
+                    _fsync_directory(fd)
             except FileExistsError as error:
                 raise LedgerError("IDENTITY_CONFLICT", "Database target already exists; it will not be overwritten.") from error
-            # After publication the target may be complete even if fsync or
-            # reopening fails. Never unlink it as error cleanup: another actor
-            # may already have opened or replaced it.
-            _fsync_directory(target.parent)
         _same_file(target, published_stat)
         result = cls.connect(target, published_stat=published_stat)
         try:

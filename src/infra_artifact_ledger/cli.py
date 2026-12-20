@@ -15,6 +15,7 @@ import stat
 import sys
 import tempfile
 
+from ._publication import link_file, owned
 from .errors import EXIT_CODES, LedgerError
 from .fingerprint import canonical_bytes, digest_bytes
 from .service import initialize, open as open_ledger
@@ -106,14 +107,24 @@ class _Output:
         parent = self.requested.parent.resolve(strict=True)
         self.path = parent / self.requested.name
         self.directory = parent.stat()
+        self.source = None
         self.published = None
 
     def check(self):
+        if self.source is not None:
+            requested, selected, original = self.source
+            try:
+                if requested.resolve(strict=True) != selected or not os.path.samestat(selected.lstat(), original):
+                    raise OSError("Database selection changed during output.")
+            except RuntimeError as error:
+                raise OSError("Cannot resolve the selected database.") from error
         if (not os.path.samestat(self.requested.parent.stat(), self.directory)
                 or not os.path.samestat(self.path.parent.stat(), self.directory)):
             raise OSError("Output directory changed.")
         if self.published is not None:
-            _check_output_file(self.path, self.published)
+            expected, changed_ns = self.published
+            if _check_output_file(self.path, expected).st_ctime_ns != changed_ns:
+                raise OSError("Output changed after publication.")
 
 
 def _check_output_file(path, expected):
@@ -121,12 +132,15 @@ def _check_output_file(path, expected):
     if (not os.path.samestat(current, expected) or current.st_size != expected.st_size
             or current.st_mtime_ns != expected.st_mtime_ns):
         raise OSError("Verified output changed.")
+    return current
 
 
 def _check_output_paths(database, *outputs):
     """Reserve SQLite names and reject aliases before publishing either file."""
     try:
-        database_paths = {Path(database).absolute(), Path(database).resolve()}
+        requested = Path(database).absolute()
+        selected = requested.resolve()
+        database_paths = {requested, selected}
         reserved = {Path(str(path) + suffix).resolve()
                     for path in database_paths for suffix in ("", "-journal", "-wal", "-shm")}
         targets = tuple(_Output(value) for value in outputs)
@@ -138,6 +152,12 @@ def _check_output_paths(database, *outputs):
             if key in seen:
                 raise LedgerError("INVALID_INPUT", "Package and descriptor outputs must be different paths.")
             seen.add(key)
+        try:
+            original = selected.lstat()
+        except FileNotFoundError as error:
+            raise LedgerError("NOT_FOUND", "Database path does not exist.") from error
+        for output in targets:
+            output.source = requested, selected, original
         return targets
     except RuntimeError as error:
         raise LedgerError("INVALID_INPUT", "Output or database path contains a symlink loop.") from error
@@ -234,25 +254,10 @@ def _write_input(args):
     return raw, request, transport
 
 
-@contextmanager
-def _owned(resource, release):
-    """Release once without letting a cleanup fault replace the primary failure."""
-    try:
-        yield resource
-    except BaseException as primary:
-        try:
-            release(resource)
-        except BaseException as cleanup:
-            primary.add_note("Output cleanup also failed: " + type(cleanup).__name__)
-        raise
-    else:
-        release(resource)
-
-
 def _write_verified(fd, content):
     # The original descriptor stays open through link and temporary cleanup.
     stream = os.fdopen(fd, "w+b", closefd=False)
-    with _owned(stream, lambda file: file.close()):
+    with owned(stream, lambda file: file.close()):
         stream.write(content)
         stream.flush()
         os.fsync(fd)
@@ -275,7 +280,7 @@ def _publication(path, content):
         output = path if isinstance(path, _Output) else _Output(path)
         output.check()
         fd, temporary = tempfile.mkstemp(prefix=".artifact-ledger-", dir=output.path.parent)
-        with _owned(fd, os.close):
+        with owned(fd, os.close):
             identity = os.fstat(fd)
 
             def remove_stage(name):
@@ -283,15 +288,14 @@ def _publication(path, content):
                     raise OSError("Temporary output was replaced.")
                 os.unlink(name)
 
-            with _owned(temporary, remove_stage):
+            with owned(temporary, remove_stage):
                 verified = _write_verified(fd, content)
                 output.check()
                 _check_output_file(temporary, verified)
-                os.link(temporary, output.path)
-                output.published = verified
-                directory = os.open(output.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                with _owned(directory, os.close):
+                with link_file(fd, output.path, output.directory) as directory:
                     os.fsync(directory)
+            # Link creation and temporary unlink legitimately change ctime.
+            output.published = verified, os.fstat(fd).st_ctime_ns
             output.check()
             yield
             output.check()
@@ -336,7 +340,15 @@ def _committed_error(error, result, request):
 
 def _dispatch(args):
     with ExitStack() as pending:
-        return _dispatch_command(args, pending)
+        result, outputs = _dispatch_command(args, pending)
+    # The descriptor is reread first. Check both names after the package's
+    # potentially much longer reread and all descriptor closes.
+    try:
+        for output in outputs:
+            output.check()
+    except OSError as error:
+        raise LedgerError("IO_ERROR", "Exported output changed.", "not_applicable") from error
+    return result
 
 
 def _dispatch_command(args, pending):
@@ -360,6 +372,8 @@ def _dispatch_command(args, pending):
         elif args.command == "read-blob":
             outputs = _check_output_paths(args.db, args.output)
         handle = initialize(args.db) if args.command == "init" else open_ledger(args.db)
+        for output in outputs:
+            output.check()
         if args.command == "init":
             result = _ok({"profile": "bounded-local-v0.1", "storage_schema_version": 1})
         elif args.command == "write":
@@ -419,7 +433,7 @@ def _dispatch_command(args, pending):
         raise LedgerError("IO_ERROR" if isinstance(error, OSError) else "INTERNAL_ERROR",
                           "The operation could not be completed.",
                           "not_committed" if args.command == "write" else "not_applicable") from error
-    return encoded
+    return encoded, outputs
 
 
 def _encode_error(error):

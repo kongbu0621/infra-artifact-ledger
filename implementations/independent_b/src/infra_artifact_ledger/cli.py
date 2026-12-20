@@ -75,7 +75,11 @@ def parser():
 
 def run(args):
     with ExitStack() as pending:
-        return _run_with_outputs(args, pending)
+        result, outputs = _run_with_outputs(args, pending)
+    # A previous file can change during the other file's final read.
+    for output in outputs:
+        output.check()
+    return result
 
 
 def _run_with_outputs(args, pending):
@@ -85,7 +89,8 @@ def _run_with_outputs(args, pending):
         # absent SQLite sidecars are reserved by the active database.
         destinations = (args.output,) if args.command == 'read-blob' else (args.package, args.descriptor)
         try:
-            database = path_value(args.db).resolve()
+            requested = path_value(args.db)
+            database = requested.resolve()
             protected = {str(database) + suffix for suffix in ('', '-journal', '-wal', '-shm')}
             outputs = tuple(Output(value) for value in destinations)
             seen = set()
@@ -97,10 +102,20 @@ def _run_with_outputs(args, pending):
                 seen.add(key)
         except (OSError, RuntimeError) as exc:
             raise c.LedgerError('INVALID_INPUT', 'cannot resolve output path') from exc
+        try:
+            original = database.lstat()
+        except FileNotFoundError as exc:
+            raise c.LedgerError('NOT_FOUND', 'database does not exist') from exc
+        except OSError as exc:
+            raise c.LedgerError('IO_ERROR', 'database identity unavailable') from exc
+        for output in outputs:
+            output.source = requested, database, original
     ledger = initialize(args.db) if args.command == 'init' else open_ledger(args.db)
     result, write_identity = None, {}
     primary = None
     try:
+        for output in outputs:
+            output.check()
         result = _run(args, ledger, write_identity, outputs, pending)
     except BaseException as exc:
         primary = exc
@@ -118,7 +133,7 @@ def _run_with_outputs(args, pending):
                     exc.details = dict(write_identity, result_ref=result['result_ref'],
                                        recorded_at=result['recorded_at'])
                 raise
-    return result
+    return result, outputs
 
 
 def _run(args, ledger, write_identity, outputs, pending):

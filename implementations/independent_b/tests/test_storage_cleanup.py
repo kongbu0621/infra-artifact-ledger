@@ -229,6 +229,37 @@ class StorageCleanupTests(unittest.TestCase):
                     with open_ledger(path) as ledger:
                         self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
 
+    def test_initialization_links_the_built_database_not_a_replacement(self):
+        link = os.link
+        for keep in (True, False):
+            with self.subTest(keep=keep):
+                root = self.root / str(keep)
+                root.mkdir()
+                target, saved = root / 'db', root / 'saved'
+                replaced = []
+
+                def switch(src, dst, **options):
+                    stage, = root.glob('.ledger-b-*')
+                    if keep:
+                        stage.rename(saved)
+                    else:
+                        stage.unlink()
+                    stage.write_bytes(b'other file')
+                    replaced.append(stage)
+                    return link(src, dst, **options)
+
+                with patch.object(os, 'link', side_effect=switch):
+                    with self.assertRaises(LedgerError) as caught:
+                        initialize(target).close()
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ('IO_ERROR', 'not_applicable'))
+                self.assertEqual(replaced[0].read_bytes(), b'other file')
+                self.assertEqual(target.exists(), keep)
+                if keep:
+                    self.assertTrue(target.samefile(saved))
+                    with open_ledger(target) as ledger:
+                        self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
+
     def test_directory_switch_during_transaction_preserves_commit_state(self):
         for action, state in (('read', 'not_applicable'), ('write', 'not_committed'), ('replay', 'committed')):
             with self.subTest(action=action):

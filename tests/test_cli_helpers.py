@@ -19,6 +19,87 @@ class CLIFileBoundaryTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
+    def test_export_checks_database_selected_before_open(self):
+        for suffix in ("-journal", "-wal", "-shm"):
+            with self.subTest(suffix=suffix):
+                root = self.root / suffix
+                left, right, link = root / "left", root / "right", root / "current"
+                for directory in (left, right):
+                    directory.mkdir(parents=True)
+                    initialize(directory / "db").close()
+                link.symlink_to(left, target_is_directory=True)
+                package, descriptor = root / "pkg", right / ("db" + suffix)
+                args = ["export", "--db", str(link / "db"), "--package", str(package),
+                        "--descriptor", str(descriptor)]
+
+                def switch(path):
+                    link.unlink()
+                    link.symlink_to(right, target_is_directory=True)
+                    return open_ledger(path)
+
+                before = (right / "db").read_bytes()
+                with patch.object(cli, "open_ledger", side_effect=switch):
+                    with self.assertRaises(LedgerError) as caught:
+                        cli._dispatch(cli._parser().parse_args(args))
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ("IO_ERROR", "not_applicable"))
+                self.assertFalse(package.exists())
+                self.assertFalse(descriptor.exists())
+                self.assertEqual((right / "db").read_bytes(), before)
+
+    def test_export_checks_the_pair_after_the_last_read(self):
+        db = self.root / "source"
+        initialize(db).close()
+        pread = os.pread
+        for action in ("replace", "rewrite", "current"):
+            with self.subTest(action=action):
+                package, descriptor = self.root / action, self.root / (action + ".json")
+                args = ["export", "--db", str(db), "--package", str(package),
+                        "--descriptor", str(descriptor)]
+                seen = []
+
+                def read_then_change(fd, count, offset):
+                    data = pread(fd, count, offset)
+                    current = package if os.path.samestat(os.fstat(fd), package.stat()) else descriptor
+                    seen.append(current)
+                    if len(seen) == 2:
+                        changed = current if action == "current" else seen[0]
+                        original = changed.stat()
+                        if action == "replace":
+                            changed.rename(self.root / "saved")
+                        changed.write_bytes(b"x" * original.st_size)
+                        os.utime(changed, ns=(original.st_atime_ns, original.st_mtime_ns))
+                    return data
+
+                with patch.object(os, "pread", side_effect=read_then_change):
+                    with self.assertRaises(LedgerError) as caught:
+                        cli._dispatch(cli._parser().parse_args(args))
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ("IO_ERROR", "not_applicable"))
+                self.assertEqual(set(seen), {package, descriptor})
+                changed = seen[-1] if action == "current" else seen[0]
+                self.assertEqual(changed.read_bytes(), b"x" * changed.stat().st_size)
+
+    def test_link_uses_verified_output_even_if_stage_name_changes(self):
+        target, saved = self.root / "result", self.root / "saved"
+        link = os.link
+        replaced = []
+
+        def switch(src, dst, **options):
+            stage, = self.root.glob(".artifact-ledger-*")
+            stage.rename(saved)
+            stage.write_bytes(b"other file")
+            replaced.append(stage)
+            return link(src, dst, **options)
+
+        with patch.object(os, "link", side_effect=switch):
+            with self.assertRaises(LedgerError) as caught:
+                cli._publish(str(target), b"verified")
+        self.assertEqual(caught.exception.code, "IO_ERROR")
+        self.assertEqual(replaced[0].read_bytes(), b"other file")
+        self.assertEqual(target.read_bytes(), b"verified")
+        self.assertTrue(target.samefile(saved))
+
     def test_replaced_output_entries_never_report_success_or_delete_other_files(self):
         real_sync = os.fsync
         for phase in ("staged", "published", "cleanup", "modified", "same-size"):
@@ -175,9 +256,9 @@ class CLIFileBoundaryTests(unittest.TestCase):
         destination = self.root / "result.bin"
         real_link = os.link
 
-        def competing_link(source, target):
-            Path(target).write_bytes(b"other writer")
-            return real_link(source, target)
+        def competing_link(source, target, **options):
+            destination.write_bytes(b"other writer")
+            return real_link(source, target, **options)
 
         with patch.object(cli.os, "link", side_effect=competing_link):
             with self.assertRaises(LedgerError) as caught:

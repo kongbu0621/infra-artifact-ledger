@@ -249,6 +249,19 @@ class Ledger:
         }:
             raise LedgerError("INTEGRITY_FAILURE", "Stored payload coverage differs from Blob records.")
 
+    def _check_remaining_blobs(self, fail_integrity):
+        # Metadata decoding failed. Visit readable rows in the same snapshot
+        # without trusting the partial metadata or materializing all payloads.
+        for identity in self._store.verification_blob_keys():
+            if identity is None or not _ID.fullmatch(identity):
+                fail_integrity("blob", LedgerError("INTEGRITY_FAILURE", "Invalid stored Blob identity."))
+                continue
+            try:
+                self._blob(self._record("blob", identity))
+                checkpoint()
+            except Exception as error:
+                fail_integrity(identity, error)
+
     def verify(self):
         with self._read():
             failures = []
@@ -266,12 +279,22 @@ class Ledger:
                     raise public from error
                 fail(location, public.message)
 
+            def verification_error():
+                return LedgerError("INTEGRITY_FAILURE", "Ledger verification failed.",
+                                   details={"failures": failures, "truncated": failure_count > 100})
+
             try:
                 metadata = self._store.metadata()
             except Exception as error:
                 fail_integrity("metadata", error)
-                raise LedgerError("INTEGRITY_FAILURE", "Ledger verification failed.",
-                                  details={"failures": failures, "truncated": False}) from error
+                # A malformed record need not prevent inspecting other Blobs.
+                # Never start a new transaction or retry a failed SQLite read.
+                if isinstance(error, LedgerError) and self._store.connection.in_transaction:
+                    try:
+                        self._check_remaining_blobs(fail_integrity)
+                    except sqlite3.Error as scan_error:
+                        fail_integrity("blobs", scan_error)
+                raise verification_error() from error
             try:
                 validate_metadata(metadata)
             except LedgerError as error:
@@ -285,7 +308,8 @@ class Ledger:
             verified_count = verified_length = 0
             for record in metadata["blobs"]:
                 checkpoint()
-                location = str(record.get("blob_ref", "blob"))
+                identity = record.get("blob_ref")
+                location = identity if isinstance(identity, str) and _ID.fullmatch(identity) else "blob"
                 try:
                     validate_record("blob", record)
                 except (LedgerError, KeyError, TypeError) as error:
@@ -304,8 +328,7 @@ class Ledger:
                 except Exception as error:
                     fail_integrity(location, error)
             if failure_count:
-                raise LedgerError("INTEGRITY_FAILURE", "Ledger verification failed.",
-                                  details={"failures": failures, "truncated": failure_count > 100})
+                raise verification_error()
             collections = [collection for collection, _ in KINDS.values()] + ["idempotency_records"]
             counts = {collection: len(metadata[collection]) for collection in collections}
             if max(*counts.values(), verified_length, verified_count) > _MAX_COUNT:

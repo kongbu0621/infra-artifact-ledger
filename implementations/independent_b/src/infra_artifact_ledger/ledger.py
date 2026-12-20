@@ -128,7 +128,9 @@ class Ledger:
                 c.require(value[c.KINDS[kind][1]] == identity, 'stored identity mismatch', 'INTEGRITY_FAILURE')
                 objects[identity] = (kind, value)
             except c.LedgerError as exc:
-                raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored object: ' + str(identity)) from exc
+                # The index itself may be corrupt. Never copy an unvalidated
+                # database key into a public error or verification report.
+                raise c.LedgerError('INTEGRITY_FAILURE', 'invalid stored object') from exc
         return objects
 
     def _operation_rows(self):
@@ -222,6 +224,14 @@ class Ledger:
     def read_blob(self, blob_ref):
         return self._blob(blob_ref)
 
+    def _check_content_coverage(self):
+        # An empty BLOB is present. Only a SQL NULL means no payload. Check
+        # ownership without loading unrelated or potentially oversized bytes.
+        mismatch = self._db.execute(
+            "SELECT 1 FROM b_objects WHERE (kind='blob') != (content IS NOT NULL) LIMIT 1"
+        ).fetchone()
+        c.require(mismatch is None, 'payload coverage differs from Blob records', 'INTEGRITY_FAILURE')
+
     def _verify(self):
         failures = []
         count = 0
@@ -237,15 +247,23 @@ class Ledger:
             c.graph(objects, operations)
         except c.LedgerError as exc:
             note('metadata', exc.message)
+        try:
+            self._check_content_coverage()
+        except c.LedgerError as exc:
+            note('payloads', exc.message)
         # Always visit every stored blob, including after the report fills up.
         verified_count = verified_bytes = 0
         # Decode each index inside the reporting boundary. An invalid TEXT
         # value must not abort cursor iteration and hide the next bad Blob.
         for kind, key in self._db.execute(
-                "SELECT typeof(owned_id), CAST(owned_id AS BLOB) FROM b_objects WHERE kind='blob'"):
+                "SELECT typeof(owned_id), substr(CAST(owned_id AS BLOB),1,257) "
+                "FROM b_objects WHERE kind='blob'"):
             try:
+                # A StableId can contain at most 256 ASCII bytes. Retain an
+                # extra byte to reject a long key rather than accept its prefix.
                 c.require(kind == 'text', 'invalid blob ID type', 'INTEGRITY_FAILURE')
                 identity = storage.decode_text(key)
+                c.stable(identity)
             except c.LedgerError as exc:
                 note('blob', exc.message)
                 continue
@@ -255,7 +273,7 @@ class Ledger:
                 verified_bytes += len(raw)
                 c.bounded(verified_bytes, c.SAFE_INT, 'verified bytes')
             except c.LedgerError as exc:
-                note(str(identity), exc.message)
+                note(identity, exc.message)
         if failures:
             raise c.LedgerError('INTEGRITY_FAILURE', 'ledger verification failed',
                                details=dict(failures=failures, truncated=count > 100))
@@ -352,6 +370,7 @@ class Ledger:
                 # Damage to other records cannot turn it into an uncommitted write.
                 replaying = True
             objects, operations = self._checked_metadata()
+            self._check_content_coverage()
             if replaying:
                 _check_replay_records(original, body, incoming, incoming_ops, objects, operations)
                 # A successful receipt replays before complete-history comparison:

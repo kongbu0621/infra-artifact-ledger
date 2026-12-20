@@ -81,6 +81,64 @@ class ReadErrorTests(unittest.TestCase):
                         self.assertEqual(self.ledger.read_blob('blob:one'), b'original\x00\xff')
         self.assertEqual(self.ledger.verify()['counts']['idempotency_records'], 2)
 
+    def test_unowned_payload_and_missing_content_block_export_and_writes(self):
+        history = self.ledger.get_history('artifact:report')
+        receipt = self.ledger.get_operation('demo:scope', 'create_artifact', 'create')
+        db = self.ledger._db
+        for kind, expression in (('artifact', "x''"), ('version', "CAST(x'ff' AS TEXT)"),
+                                 ('content_root', 'zeroblob(5)'), ('blob', 'NULL')):
+            with self.subTest(kind=kind):
+                db.execute('UPDATE b_objects SET content=' + expression + ' WHERE kind=?', (kind,))
+                before = self.path.read_bytes()
+                try:
+                    self.assertEqual(self.ledger.get_history('artifact:report'), history)
+                    self.assertEqual(self.ledger.get_operation('demo:scope', 'create_artifact', 'create'), receipt)
+                    for operation, state in (
+                        (self.ledger.verify, 'not_applicable'),
+                        (self.ledger.export_bundle, 'not_applicable'),
+                        (lambda: self.ledger.execute(wire(create())), 'committed'),
+                        (lambda: self.ledger.execute(wire(create('artifact:new', 'new'))), 'not_committed'),
+                    ):
+                        with self.assertRaises(LedgerError) as caught:
+                            operation()
+                        error = caught.exception
+                        self.assertEqual((error.code, error.commit_state), ('INTEGRITY_FAILURE', state))
+                        if state == 'committed':
+                            self.assertEqual(error.details['result_ref'], 'artifact:report')
+                            self.assertEqual(error.details['recorded_at'], receipt['idempotency_record']['recorded_at'])
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(self.path.read_bytes(), before)
+                finally:
+                    db.execute('UPDATE b_objects SET content=? WHERE kind=?',
+                               (b'original\x00\xff' if kind == 'blob' else None, kind))
+        self.assertEqual(self.ledger.verify()['verified_blob_count'], 1)
+
+    def test_empty_blob_is_present_but_empty_content_on_other_objects_is_damage(self):
+        request = append(version='version:empty', blob='blob:empty', root='root:empty', key='empty', raw=b'')
+        self.ledger.execute(wire(request), payloads={'blob:empty': b''})
+        self.assertEqual(self.ledger.read_blob('blob:empty'), b'')
+        self.assertEqual(self.ledger.verify()['verified_blob_count'], 2)
+        self.ledger._db.execute("UPDATE b_objects SET content=x'' WHERE owned_id='artifact:report'")
+        with self.assertRaises(LedgerError) as caught:
+            self.ledger.verify()
+        self.assertEqual(caught.exception.code, 'INTEGRITY_FAILURE')
+        self.assertEqual(set(caught.exception.details), {'failures', 'truncated'})
+        self.assertEqual(self.ledger.read_blob('blob:empty'), b'')
+
+    def test_damaged_blob_id_cannot_overflow_the_verification_report(self):
+        # Duplicating this key in the metadata reason and Blob location exceeds 8 MiB.
+        self.ledger._db.execute("UPDATE b_objects SET owned_id=? WHERE kind='blob'", ('x' * 4200000,))
+        before = self.path.read_bytes()
+        with self.assertRaises(LedgerError) as caught:
+            self.ledger.verify()
+        error = caught.exception
+        self.assertEqual((error.code, error.commit_state), ('INTEGRITY_FAILURE', 'not_applicable'))
+        self.assertLessEqual(len(wire(error.envelope())) + 1, 8 * 1024 * 1024)
+        self.assertIn('blob', {f['location'] for f in error.details['failures']})
+        self.assertNotIn('x' * 257, str(error.details))
+        self.assertFalse(self.ledger._db.in_transaction)
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_invalid_blob_index_text_keeps_verify_report_and_checks_other_blobs(self):
         request = append(version='version:two', blob='blob:two', root='root:two', key='second', raw=b'ok')
         self.ledger.execute(wire(request), payloads={'blob:two': b'ok'})

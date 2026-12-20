@@ -442,6 +442,16 @@ class SQLiteStore:
             raise LedgerError("INTEGRITY_FAILURE", "Persisted Blob is not binary data.", details={"blob_ref": blob_ref})
         return data
 
+    def verification_blob_keys(self):
+        # One malformed TEXT value must not abort the iterator. Stable IDs
+        # are ASCII and at most 256 bytes. Do not return an unbounded bad key.
+        for (key,) in self.execute(
+            "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=256 "
+            "THEN CAST(id AS BLOB) END FROM records WHERE kind='blob' ORDER BY id"
+        ):
+            checkpoint()
+            yield key.decode("ascii") if key is not None and key.isascii() else None
+
     def operation_records(self):
         for scope, kind, key, result_ref, raw in self.execute(
             "SELECT scope,kind,key,result_ref,data FROM operations"

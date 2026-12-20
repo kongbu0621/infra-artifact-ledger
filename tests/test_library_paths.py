@@ -31,8 +31,8 @@ class LibraryPathTests(unittest.TestCase):
                     with self.subTest(operation=operation.__name__, path_type=type(path).__name__):
                         with patch("infra_artifact_ledger.sqlite_store.sqlite3.connect",
                                    wraps=sqlite3.connect) as connect, \
-                                patch("infra_artifact_ledger.sqlite_store.tempfile.TemporaryDirectory",
-                                      wraps=tempfile.TemporaryDirectory) as staging:
+                                patch("infra_artifact_ledger.sqlite_store.tempfile.mkdtemp",
+                                      wraps=tempfile.mkdtemp) as staging:
                             with self.assertRaises(LedgerError) as failure:
                                 operation(path)
                             self.assertEqual((failure.exception.code, failure.exception.commit_state),

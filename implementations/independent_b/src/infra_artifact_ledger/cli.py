@@ -1,12 +1,13 @@
 """Thin file/argument adapter; all write semantics go through execute()."""
 import argparse
+from contextlib import ExitStack
 import errno
 import os
 import stat
 import sys
 from . import contract as c
-from . import initialize, open as open_ledger
-from .storage import _closing, path_value, publish
+from .ledger import initialize, _open as open_ledger
+from .storage import DatabaseBinding, Output, _closing, path_value, publish
 
 EXITS = {**dict.fromkeys(('INVALID_INPUT', 'UNSUPPORTED_VERSION', 'UNSUPPORTED_PROFILE', 'RESOURCE_LIMIT'), 2),
          'NOT_FOUND': 3, 'IDENTITY_CONFLICT': 4, 'IDEMPOTENCY_CONFLICT': 4,
@@ -73,24 +74,54 @@ def parser():
 
 
 def run(args):
+    with ExitStack() as pending:
+        result, outputs = _run_with_outputs(args, pending)
+    # A previous file can change during the other file's final read.
+    for output in outputs:
+        output.check()
+    return result
+
+
+def _run_with_outputs(args, pending):
+    outputs = ()
     if args.command in ('read-blob', 'export'):
         # Check every destination before opening or publishing anything. Even
         # absent SQLite sidecars are reserved by the active database.
         destinations = (args.output,) if args.command == 'read-blob' else (args.package, args.descriptor)
         try:
-            database = path_value(args.db).resolve()
-            protected = {str(database) + suffix for suffix in ('', '-journal', '-wal', '-shm')}
-            for destination in destinations:
-                c.require(str(path_value(destination).resolve()) not in protected,
+            requested = path_value(args.db)
+            database = requested.parent.resolve() / requested.name
+            try:
+                selection = DatabaseBinding.capture(requested, database)
+            except FileNotFoundError:
+                selection = None
+            except OSError as exc:
+                raise c.LedgerError('IO_ERROR', 'database identity unavailable') from exc
+            resolved = database.resolve()
+            protected = {str(resolved) + suffix for suffix in ('', '-journal', '-wal', '-shm')}
+            outputs = tuple(Output(value) for value in destinations)
+            seen = set()
+            for output in outputs:
+                c.require(str(output.target.resolve()) not in protected,
                           'output overlaps database or SQLite sidecar')
+                key = output.identity.st_dev, output.identity.st_ino, output.target.name
+                c.require(key not in seen, 'package and descriptor must be distinct files')
+                seen.add(key)
         except (OSError, RuntimeError) as exc:
             raise c.LedgerError('INVALID_INPUT', 'cannot resolve output path') from exc
-    ledger = initialize(args.db) if args.command == 'init' else open_ledger(args.db)
+        if selection is None:
+            raise c.LedgerError('NOT_FOUND', 'database does not exist')
+        for output in outputs:
+            output.source = selection
+        ledger = open_ledger(requested, selection=selection)
+    else:
+        ledger = initialize(args.db) if args.command == 'init' else open_ledger(args.db)
     result, write_identity = None, {}
     primary = None
     try:
-        result = _run(args, ledger, write_identity)
-        return result
+        for output in outputs:
+            output.check()
+        result = _run(args, ledger, write_identity, outputs, pending)
     except BaseException as exc:
         primary = exc
         raise
@@ -98,6 +129,8 @@ def run(args):
         # Track this call's failure, not an exception handled by its caller.
         try:
             ledger.close()
+            if primary is None:
+                ledger._check_location()
         except BaseException as exc:
             if primary is not None:
                 primary.add_note('Ledger close also failed: ' + type(exc).__name__)
@@ -107,9 +140,10 @@ def run(args):
                     exc.details = dict(write_identity, result_ref=result['result_ref'],
                                        recorded_at=result['recorded_at'])
                 raise
+    return result, outputs
 
 
-def _run(args, ledger, write_identity):
+def _run(args, ledger, write_identity, outputs, pending):
     command = args.command
     if command == 'init':
         data = dict(profile=c.PROFILE, storage_schema_version=1)
@@ -154,13 +188,13 @@ def _run(args, ledger, write_identity):
     elif command == 'read-blob':
         raw = ledger.read_blob(args.blob_ref)
         data = dict(blob_ref=args.blob_ref, byte_length=len(raw), digest=c.digest(raw))
-        publish(args.output, raw)
+        publish(outputs[0], raw, pending)
     elif command == 'verify':
         data = ledger.verify()
     else:
         bundle = ledger.export_bundle()
-        publish(args.package, bundle['package_utf8'])
-        publish(args.descriptor, bundle['descriptor_utf8'])
+        publish(outputs[0], bundle['package_utf8'], pending)
+        publish(outputs[1], bundle['descriptor_utf8'], pending)
         data = dict(descriptor=c.parse(bundle['descriptor_utf8'], 4096))
     c.success_data(data)
     return dict(status='OK', commit_state='not_applicable', data=data)

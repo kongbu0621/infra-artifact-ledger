@@ -102,14 +102,33 @@ class Ledger:
         except Exception as error:
             raise _error(error, "not_applicable") from error
 
+    def _check_location(self):
+        # Path metadata remains available to the CLI after connection close.
+        try:
+            self._store.check_database()
+        except OSError as error:
+            raise LedgerError("IO_ERROR", "The selected database location changed.", "not_applicable") from error
+
     @contextmanager
     def _read(self):
         began = False
         try:
             began = not self._store.connection.in_transaction
             self._store.begin()
-            yield
+            try:
+                yield
+                self._check_location()
+            except BaseException as primary:
+                # Give an interrupted ROLLBACK the same cleanup path on a
+                # failed lookup as on a hit, without replacing the read error.
+                try:
+                    if self._store.connection.in_transaction:
+                        self._store.rollback()
+                except BaseException:
+                    BaseException.add_note(primary, "Initial read transaction cleanup failed.")
+                raise
             self._store.rollback()
+            self._check_location()
         except BaseException as error:
             if began:
                 try:
@@ -152,8 +171,10 @@ class Ledger:
     def get_history(self, artifact_id):
         with self._read():
             _identity(artifact_id)
-            artifact = self._record("artifact", artifact_id)
+            # A missing Artifact may still have versions or a create receipt.
+            # Validate the snapshot before treating the lookup as a clean miss.
             metadata = self._metadata()
+            artifact = self._record("artifact", artifact_id)
             versions = [record for record in metadata["versions"] if record["artifact_id"] == artifact_id]
             version_ids = {record["version_id"] for record in versions}
             provenance = [record for record in metadata["provenance_links"]
@@ -166,6 +187,15 @@ class Ledger:
             validate_operation_query(query)
             record = self._store.operation(scope, kind, key)
             if record is None:
+                # A displaced lookup key can hide a committed request. Check
+                # the receipt rows in this snapshot without reading payloads.
+                for stored in self._store.operation_records():
+                    try:
+                        validate_record("idempotency_record", stored)
+                    except LedgerError as error:
+                        raise LedgerError("INTEGRITY_FAILURE", "Stored successful operation is invalid.") from error
+                    if _tuple(stored) == (scope, kind, key):
+                        raise LedgerError("INTEGRITY_FAILURE", "Operation lookup missed a stored receipt.")
                 raise LedgerError("NOT_FOUND", "No successful operation with this identity was found.")
             # Metadata integrity is checked, but deliberately no Blob is read.
             self._metadata()
@@ -219,6 +249,19 @@ class Ledger:
         }:
             raise LedgerError("INTEGRITY_FAILURE", "Stored payload coverage differs from Blob records.")
 
+    def _check_remaining_blobs(self, fail_integrity):
+        # Metadata decoding failed. Visit readable rows in the same snapshot
+        # without trusting the partial metadata or materializing all payloads.
+        for identity in self._store.verification_blob_keys():
+            if identity is None or not _ID.fullmatch(identity):
+                fail_integrity("blob", LedgerError("INTEGRITY_FAILURE", "Invalid stored Blob identity."))
+                continue
+            try:
+                self._blob(self._record("blob", identity))
+                checkpoint()
+            except Exception as error:
+                fail_integrity(identity, error)
+
     def verify(self):
         with self._read():
             failures = []
@@ -236,12 +279,22 @@ class Ledger:
                     raise public from error
                 fail(location, public.message)
 
+            def verification_error():
+                return LedgerError("INTEGRITY_FAILURE", "Ledger verification failed.",
+                                   details={"failures": failures, "truncated": failure_count > 100})
+
             try:
                 metadata = self._store.metadata()
             except Exception as error:
                 fail_integrity("metadata", error)
-                raise LedgerError("INTEGRITY_FAILURE", "Ledger verification failed.",
-                                  details={"failures": failures, "truncated": False}) from error
+                # A malformed record need not prevent inspecting other Blobs.
+                # Never start a new transaction or retry a failed SQLite read.
+                if isinstance(error, LedgerError) and self._store.connection.in_transaction:
+                    try:
+                        self._check_remaining_blobs(fail_integrity)
+                    except sqlite3.Error as scan_error:
+                        fail_integrity("blobs", scan_error)
+                raise verification_error() from error
             try:
                 validate_metadata(metadata)
             except LedgerError as error:
@@ -255,7 +308,8 @@ class Ledger:
             verified_count = verified_length = 0
             for record in metadata["blobs"]:
                 checkpoint()
-                location = str(record.get("blob_ref", "blob"))
+                identity = record.get("blob_ref")
+                location = identity if isinstance(identity, str) and _ID.fullmatch(identity) else "blob"
                 try:
                     validate_record("blob", record)
                 except (LedgerError, KeyError, TypeError) as error:
@@ -274,8 +328,7 @@ class Ledger:
                 except Exception as error:
                     fail_integrity(location, error)
             if failure_count:
-                raise LedgerError("INTEGRITY_FAILURE", "Ledger verification failed.",
-                                  details={"failures": failures, "truncated": failure_count > 100})
+                raise verification_error()
             collections = [collection for collection, _ in KINDS.values()] + ["idempotency_records"]
             counts = {collection: len(metadata[collection]) for collection in collections}
             if max(*counts.values(), verified_length, verified_count) > _MAX_COUNT:
@@ -370,8 +423,10 @@ class Ledger:
                 # later content corruption or releasing the lock fails.
                 committed = True
                 self._check_replay(request, metadata, supplied, previous)
+                self._check_location()
                 self._store.rollback()
                 began = False
+                self._check_location()
                 return self._success(previous, replayed=True)
             current = self._metadata()
             self._verify_indexes(current)
@@ -396,9 +451,13 @@ class Ledger:
             for historical_record in historical_ops:
                 self._store.insert_operation(historical_record)
             self._store.insert_operation(operation_record)
+            self._check_location()
             committing = True
             self._store.commit()
             committed = True
+            # COMMIT can wait while the caller's name is redirected. Preserve
+            # the confirmed outcome and original receipt if the name changed.
+            self._check_location()
             return self._success(operation_record)
         except BaseException as error:
             if not isinstance(error, Exception):
@@ -448,7 +507,14 @@ class Ledger:
 
         def require_record(record_kind, original, *, without_time=False):
             field = KINDS[record_kind][1]
-            actual = self._record(record_kind, original[field])
+            try:
+                actual = self._record(record_kind, original[field])
+            except LedgerError as error:
+                if error.code != "NOT_FOUND":
+                    raise
+                # The original request can require a record that the remaining
+                # graph no longer references, e.g. a lost ProvenanceLink.
+                raise LedgerError("INTEGRITY_FAILURE", "Committed record is missing or has the wrong type.") from error
             if without_time:
                 actual = {key: value for key, value in actual.items() if key != "recorded_at"}
             if actual != original:
@@ -481,14 +547,15 @@ class Ledger:
             refs = {record["blob_ref"] for record in incoming["blobs"]}
         if not supplied.keys() <= refs:
             raise _RejectedReplayInput("INVALID_INPUT", "Payload references are outside the replayed content closure.")
-        for ref in refs:
+        # Reject bad retransmissions before checking stored bytes, regardless of set order.
+        for ref, data in supplied.items():
             record = self._record("blob", ref)
-            if ref in supplied:
-                try:
-                    check_payload(record, supplied[ref])
-                except LedgerError as error:
-                    raise _RejectedReplayInput(error.code, error.message, details=error.details) from error
-            self._blob(record)
+            try:
+                check_payload(record, data)
+            except LedgerError as error:
+                raise _RejectedReplayInput(error.code, error.message, details=error.details) from error
+        for ref in refs:
+            self._blob(self._record("blob", ref))
 
     def _create(self, request, current, timestamp):
         record = {**request["body"]["artifact"], "recorded_at": timestamp}
@@ -508,16 +575,10 @@ class Ledger:
             collection, _ = KINDS[record_kind]
             for item in body[collection]:
                 record = {**item, "recorded_at": timestamp} if record_kind == "provenance_link" else item
-                if record_kind == "provenance_link" and record["subject_version_ref"] != version["version_id"]:
-                    raise LedgerError("INVALID_INPUT", "Append provenance must have the new Version as its subject.")
                 additions.append((record_kind, record))
         accepted = []
-        seen = set()
         for record_kind, record in additions:
             identity = record[KINDS[record_kind][1]]
-            if identity in seen:
-                raise LedgerError("INVALID_INPUT", "Owned ID is repeated within the append request.")
-            seen.add(identity)
             previous = existing.get(identity)
             if previous is not None:
                 if record_kind in ("version", "provenance_link") or previous != (record_kind, record):
@@ -527,9 +588,12 @@ class Ledger:
         combined = {name: list(value) if isinstance(value, list) else value for name, value in current.items()}
         for record_kind, record in accepted:
             combined[KINDS[record_kind][0]].append(record)
-        validate_metadata(combined)
+        # Check membership in this version before the whole graph. An extra
+        # record is invalid input whether or not another version already uses it.
         refs = content_blob_refs(combined, version)
         all_records = _record_map(combined)
+        if any(ref not in all_records or all_records[ref][0] != "blob" for ref in refs):
+            raise LedgerError("INTEGRITY_FAILURE", "Version content does not resolve to a Blob.")
         root = all_records[version["content_root_ref"]][1]
         for record in body["content_roots"]:
             if record["content_root_ref"] != version["content_root_ref"]:
@@ -539,19 +603,19 @@ class Ledger:
                 raise LedgerError("INVALID_INPUT", "Append includes an unrelated Manifest.")
         if any(record["blob_ref"] not in refs for record in body["blobs"]) or not supplied.keys() <= refs:
             raise LedgerError("INVALID_INPUT", "Append includes content outside the new Version closure.")
+        validate_metadata(combined)
         if sum(all_records[ref][1]["byte_length"] for ref in refs) > MAX_PAYLOAD:
             raise LedgerError("RESOURCE_LIMIT", "Version content closure exceeds 256 MiB.")
-        new_payloads = {}
+        missing = min((ref for ref in refs if ref not in existing and ref not in supplied), default=None)
+        if missing is not None:
+            raise LedgerError("INVALID_INPUT", "Every new Blob requires its immutable payload bytes.",
+                              details={"blob_ref": missing})
+        for ref, data in supplied.items():
+            check_payload(all_records[ref][1], data)
         for ref in refs:
-            record = all_records[ref][1]
-            if ref in supplied:
-                check_payload(record, supplied[ref])
             if ref in existing:
-                self._blob(record)
-            elif ref in supplied:
-                new_payloads[ref] = supplied[ref]
-            else:
-                raise LedgerError("INVALID_INPUT", "Every new Blob requires its immutable payload bytes.", details={"blob_ref": ref})
+                self._blob(all_records[ref][1])
+        new_payloads = {ref: data for ref, data in supplied.items() if ref not in existing}
         return accepted, new_payloads, [], version["version_id"]
 
     @staticmethod
@@ -623,7 +687,11 @@ def initialize(path):
 
 def open(path):
     """Open an existing, exactly compatible Ledger without migration."""
+    return _open(path)
+
+
+def _open(path, *, selection=None):
     try:
-        return Ledger(SQLiteStore.connect(path))
+        return Ledger(SQLiteStore.connect(path, selection=selection))
     except Exception as error:
         raise _error(error, "not_applicable") from error

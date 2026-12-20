@@ -282,8 +282,8 @@ class CleanupErrorTests(unittest.TestCase):
 from unittest.mock import patch
 from infra_artifact_ledger import cli
 real_open = cli.open_ledger
-def open_fault(path):
-    ledger = real_open(path)
+def open_fault(path, **options):
+    ledger = real_open(path, **options)
     real = ledger._db
     class Fault:
         def __getattr__(self, name):

@@ -4,8 +4,10 @@ The fault adapter executes real SQLite statements on new synthetic databases.
 It models failures before/after their return, not physical crash durability.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -80,8 +82,8 @@ class ReadTransactionTests(unittest.TestCase):
 from unittest.mock import patch
 from infra_artifact_ledger import cli
 real_open = cli.open_ledger
-def closed_open(path):
-    ledger = real_open(path)
+def closed_open(path, **options):
+    ledger = real_open(path, **options)
     ledger.close()
     return ledger
 with patch.object(cli, 'open_ledger', side_effect=closed_open):
@@ -107,6 +109,70 @@ with patch.object(cli, 'open_ledger', side_effect=closed_open):
                 for name in ('blob-output', 'package', 'descriptor'):
                     self.assertFalse((self.path.parent/name).exists())
             self.assert_preserved(self.ledger)
+
+    def test_interrupted_read_rollback_releases_lock_without_repeating_query(self):
+        for key, expected in (('append', 'IO_ERROR'), ('missing', 'NOT_FOUND')):
+            with self.subTest(key=key), open_ledger(self.path) as handle:
+                db = handle._db
+                statements = []
+                interrupted = False
+
+                def progress():
+                    nonlocal interrupted
+                    if not interrupted and statements and statements[-1] == 'ROLLBACK':
+                        interrupted = True
+                        return 1
+                    return 0
+
+                db.set_trace_callback(statements.append)
+                db.set_progress_handler(progress, 1)
+                try:
+                    with self.assertRaises(LedgerError) as caught:
+                        handle.get_operation('demo:scope', 'append_version', key)
+                finally:
+                    db.set_progress_handler(None, 0)
+                    db.set_trace_callback(None)
+                self.assertTrue(interrupted)
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 (expected, 'not_applicable'))
+                if key == 'append':
+                    self.assertEqual(caught.exception.__cause__.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+                else:
+                    self.assertFalse(getattr(caught.exception, '__notes__', []))
+                self.assertEqual(statements.count('BEGIN'), 1)
+                self.assertFalse(db.in_transaction)
+                with closing(sqlite3.connect(self.path, timeout=0)) as observer:
+                    observer.execute('BEGIN EXCLUSIVE')
+                    observer.execute('ROLLBACK')
+                self.assert_preserved(handle)
+
+    def test_read_exit_fault_releases_only_the_owned_lock(self):
+        for key in ('append', 'absent'):
+            for interrupt in (False, True):
+                for after in (False, True):
+                    with self.subTest(key=key, interrupt=interrupt, after=after), open_ledger(self.path) as handle:
+                        db = handle._db
+                        statements = []
+                        db.set_trace_callback(statements.append)
+                        fault = ConnectionFault(db, 'ROLLBACK', interrupt=interrupt, after=after)
+                        expected = KeyboardInterrupt if interrupt and key == 'append' else LedgerError
+                        with patch.object(handle, '_db', fault), self.assertRaises(expected) as caught:
+                            handle.get_operation('demo:scope', 'append_version', key)
+                        if expected is LedgerError:
+                            code = 'NOT_FOUND' if key == 'absent' else 'IO_ERROR'
+                            self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                             (code, 'not_applicable'))
+                        self.assertFalse(fault.armed)
+                        self.assertFalse(db.in_transaction)
+                        self.assertEqual(statements.count('BEGIN'), 1)
+                        self.assertEqual(statements.count('ROLLBACK'), 1)
+                        # Check another process before reading the file through a
+                        # raw descriptor, which would drop this process's locks.
+                        subprocess.run([sys.executable, '-IB', '-c',
+                                        'import sqlite3, sys; db = sqlite3.connect(sys.argv[1], timeout=0); '
+                                        'db.execute("BEGIN EXCLUSIVE"); db.rollback(); db.close()',
+                                        self.path], check=True, timeout=10)
+                        self.assert_preserved(handle)
 
     def test_begin_failure_releases_owned_transaction_and_same_handle_continues(self):
         real = self.ledger._db

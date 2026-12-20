@@ -5,15 +5,21 @@ named methods. These ordinary internal boundaries also let the test suite
 exercise failures without adding any environment-controlled product hooks.
 """
 
+import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from functools import lru_cache
+from typing import NamedTuple
 
 from .errors import LedgerError
 from ._checkpoints import checkpoint
+from ._publication import link_file, owned
+from ._sqlite_header import sidecar_error
 from .fingerprint import canonical_bytes
 from .records import KINDS, PROFILE, empty_metadata
 from .validation import MAX_JSON, parse_json
@@ -50,18 +56,34 @@ def _close_after_failure(connection, error):
 
 
 @contextmanager
-def _staging_directory(parent):
-    temporary = tempfile.TemporaryDirectory(prefix=".artifact-ledger-init-", dir=parent)
+def _staged_database(parent):
+    # Only remove the file we created. Recursive cleanup could delete a
+    # replacement or unexpected recovery files after a failed build.
+    directory = Path(tempfile.mkdtemp(prefix=".artifact-ledger-init-", dir=parent))
+    staged = directory / "ledger.sqlite"
+    identity = primary = None
     try:
-        yield Path(temporary.name)
+        with ExitStack() as pins:
+            fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with owned(fd, os.close):
+                identity = os.fstat(fd)
+                # Keep a path-only reference. Closing a regular raw descriptor
+                # after publication could release another SQLite handle's locks.
+                pin = pins.enter_context(owned(os.open(f"/proc/self/fd/{fd}", os.O_PATH), os.close))
+            yield staged, identity, pin
     except BaseException as error:
-        try:
-            temporary.cleanup()
-        except BaseException:
-            BaseException.add_note(error, "Private initialization directory cleanup also failed.")
+        primary = error
         raise
-    else:
-        temporary.cleanup()
+    finally:
+        try:
+            if identity is not None:
+                _same_file(staged, identity)
+                staged.unlink()
+            directory.rmdir()
+        except BaseException:
+            if primary is None:
+                raise
+            BaseException.add_note(primary, "Private initialization directory cleanup also failed.")
 
 
 @lru_cache(maxsize=1)
@@ -81,18 +103,81 @@ def _expected_layout():
     return result
 
 
-def _fsync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def _fsync_directory(fd):
+    os.fsync(fd)
 
 
 def _same_file(path, expected):
     current = path.stat(follow_symlinks=False)
     if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
-        raise LedgerError("IO_ERROR", "The newly published database path was replaced.")
+        raise LedgerError("IO_ERROR", "The database path no longer identifies the original file.")
+
+
+def _check_sidecars(path):
+    failure = sidecar_error(path)
+    if failure:
+        code, message = failure
+        raise LedgerError("UNSUPPORTED_PROFILE" if code == "UNSUPPORTED_FORMAT" else code, message)
+
+
+class DatabaseSelection(NamedTuple):
+    """One caller path, resolved database and actual SQLite journal directory."""
+
+    requested: Path
+    target: Path
+    identity: os.stat_result
+    directory: os.stat_result
+
+    @classmethod
+    def capture(cls, requested, target):
+        directory = target.parent.stat()
+        return cls(requested, target, target.lstat(), directory)
+
+    def check(self):
+        # A new directory at the same name can contain a hard link to the
+        # original database and a different set of recovery files.
+        try:
+            if self.requested.resolve(strict=True) != self.target:
+                raise OSError("The database path now resolves to another location.")
+        except RuntimeError as error:
+            raise OSError("Cannot resolve the database path.") from error
+        if not os.path.samestat(self.target.parent.stat(), self.directory):
+            raise OSError("The database directory changed.")
+        if not os.path.samestat(self.target.lstat(), self.identity):
+            raise OSError("The database file changed.")
+
+    def check_binding(self):
+        self.check()
+        _check_sidecars(self.target)
+
+
+def _preflight(path, expected):
+    # Even a read-only PRAGMA can start SQLite recovery. A separate process
+    # reads just the header without disturbing other handles' POSIX locks.
+    if not sys.executable:
+        raise OSError("No interpreter for database header inspection.")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-ISB", Path(__file__).with_name("_sqlite_header.py"),
+             "--ledger-header", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=True, timeout=5)
+        header = json.loads(result.stdout)
+    except (subprocess.SubprocessError, ValueError) as error:
+        raise OSError("Database header inspection failed.") from error
+    if not isinstance(header, dict):
+        raise OSError("Invalid database inspection result.")
+    if header.get("ok") is False and header.get("code") in (
+            "IO_ERROR", "INVALID_INPUT", "NOT_FOUND", "INTEGRITY_FAILURE", "UNSUPPORTED_VERSION"):
+        raise LedgerError(header["code"], "Cannot read the existing Ledger header.")
+    if (header.get("ok") is not True or type(header.get("delete")) is not bool
+            or not all(type(header.get(key)) is int for key in ("device", "inode", "application", "version"))):
+        raise OSError("Incomplete database inspection result.")
+    if (header["device"], header["inode"]) != (expected.st_dev, expected.st_ino):
+        raise OSError("Database changed during header inspection.")
+    if header["application"] != APPLICATION_ID or header["version"] != SCHEMA_VERSION:
+        raise LedgerError("UNSUPPORTED_VERSION", "Unknown or incompatible local Ledger format.")
+    if not header["delete"]:
+        raise LedgerError("UNSUPPORTED_PROFILE", "Only the SQLite DELETE journal profile is supported.")
 
 
 def _require_new_target(target):
@@ -100,8 +185,13 @@ def _require_new_target(target):
     # created main file beside an old hot journal could consume or remove that
     # unrelated recovery evidence. This initializer does not perform recovery.
     for candidate in (target, *(Path(str(target) + suffix) for suffix in ("-journal", "-wal", "-shm"))):
-        if os.path.lexists(candidate):
-            raise LedgerError("IDENTITY_CONFLICT", "Database target or SQLite sidecar already exists; it will not be overwritten.")
+        # Only a missing entry establishes that the name is available.
+        # lexists() would also suppress I/O and permission errors.
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        raise LedgerError("IDENTITY_CONFLICT", "Database target or SQLite sidecar already exists; it will not be overwritten.")
 
 
 def reference_rows(kind, record):
@@ -155,31 +245,47 @@ def _sql_text(raw):
 class SQLiteStore:
     """One handle owns one thread-bound, explicitly controlled connection."""
 
-    def __init__(self, connection):
+    def __init__(self, connection, *, binding=None):
+        self._binding = binding
         self.connection = connection
         self.connection.text_factory = _sql_text
         self.closed = False
 
     @classmethod
-    def connect(cls, path, *, create=False):
-        target = _path(path)
+    def connect(cls, path, *, create=False, selection=None):
+        requested = _path(path)
         if create:
-            return cls._initialize(target)
-        if not target.exists():
-            raise LedgerError("NOT_FOUND", "Database path does not exist.")
+            return cls._initialize(requested)
+        if selection is None:
+            try:
+                # SQLite looks up recovery files beside the resolved main file.
+                target = requested.resolve(strict=True)
+                selection = DatabaseSelection.capture(requested, target)
+            except FileNotFoundError as error:
+                raise LedgerError("NOT_FOUND", "Database path does not exist.") from error
+        else:
+            # Initialization and CLI output checks already selected a file.
+            # Do not adopt a different hot database before the first PRAGMA.
+            if requested != selection.requested:
+                raise OSError("The selected database request changed.")
+            selection.check()
+        target = selection.target
+        _preflight(target, selection.identity)
+        selection.check_binding()
         connection = None
         try:
             # URI mode=rw avoids implicitly creating a database after a race.
             connection = sqlite3.connect(target.as_uri() + "?mode=rw", uri=True,
                                          timeout=5.0, isolation_level=None)
-            store = cls(connection)
+            # A first read can roll back a hot journal. Check the published
+            # identity again after opening, before SQLite reads any pages.
+            selection.check_binding()
+            store = cls(connection, binding=selection)
             store.execute("PRAGMA foreign_keys=ON")
             store.execute("PRAGMA busy_timeout=5000")
-            store._validate_format()
-            # Do not silently change a caller's incompatible live DB mode.
-            if store.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
-                raise LedgerError("UNSUPPORTED_PROFILE", "Database journal mode is not the supported DELETE profile.")
+            store.validate_live_format()
             store.execute("PRAGMA synchronous=FULL")
+            selection.check_binding()
             return store
         except BaseException as error:
             if connection is not None:
@@ -191,13 +297,13 @@ class SQLiteStore:
         # Build in an owned directory on the same filesystem. No SQLite
         # initialization statement ever runs against the public target path.
         _require_new_target(target)
-        with _staging_directory(target.parent) as directory:
-            staged = directory / "ledger.sqlite"
-            fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
+        parent = target.parent.resolve(strict=True)
+        directory = parent.stat()
+        with _staged_database(parent) as (staged, published_stat, pin):
             connection = sqlite3.connect(staged.as_uri() + "?mode=rw", uri=True,
                                          timeout=5.0, isolation_level=None)
             try:
+                _same_file(staged, published_stat)
                 store = cls(connection)
                 store.execute("PRAGMA foreign_keys=ON")
                 store.execute("PRAGMA journal_mode=DELETE")
@@ -214,29 +320,37 @@ class SQLiteStore:
                 raise
             else:
                 connection.close()
-            fd = os.open(staged, os.O_RDONLY)
+            _same_file(staged, published_stat)
+            fd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
+                if not os.path.samestat(os.fstat(fd), published_stat):
+                    raise LedgerError("IO_ERROR", "Staged database was replaced before sync.")
                 os.fsync(fd)
-                published_stat = os.fstat(fd)
             finally:
                 os.close(fd)
             _require_new_target(target)
+            _same_file(staged, published_stat)
             try:
-                os.link(staged, target)
+                with link_file(pin, target, directory) as fd:
+                    # Publication has happened. Never delete a public target as
+                    # cleanup, even if directory sync or reopening now fails.
+                    _fsync_directory(fd)
             except FileExistsError as error:
                 raise LedgerError("IDENTITY_CONFLICT", "Database target already exists; it will not be overwritten.") from error
-            # After publication the target may be complete even if fsync or
-            # reopening fails. Never unlink it as error cleanup: another actor
-            # may already have opened or replaced it.
-            _fsync_directory(target.parent)
         _same_file(target, published_stat)
-        result = cls.connect(target)
+        selection = DatabaseSelection(target, parent / target.name, published_stat, directory)
+        result = cls.connect(target, selection=selection)
         try:
-            _same_file(target, published_stat)
+            result.check_database()
         except BaseException as error:
             _close_after_failure(result, error)
             raise
         return result
+
+    def validate_live_format(self):
+        self._validate_format()
+        if self.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
+            raise LedgerError("UNSUPPORTED_PROFILE", "Database journal mode is not the supported DELETE profile.")
 
     def _validate_format(self):
         try:
@@ -269,7 +383,17 @@ class SQLiteStore:
         return self.connection.execute(sql, parameters)
 
     def begin(self, write=False):
+        # A live handle may outlast a file replacement or a schema change.
+        # Private builds and already isolated snapshot copies have no binding.
+        if self._binding is not None:
+            self._binding.check_binding()
         self.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        if self._binding is not None:
+            self.validate_live_format()
+
+    def check_database(self):
+        if self._binding is not None:
+            self._binding.check()
 
     def commit(self):
         self.execute("COMMIT")
@@ -318,17 +442,17 @@ class SQLiteStore:
             raise LedgerError("INTEGRITY_FAILURE", "Persisted Blob is not binary data.", details={"blob_ref": blob_ref})
         return data
 
-    def metadata(self):
-        metadata = empty_metadata()
-        for identity, kind, raw in self.execute("SELECT id,kind,data FROM records ORDER BY id"):
+    def verification_blob_keys(self):
+        # One malformed TEXT value must not abort the iterator. Stable IDs
+        # are ASCII and at most 256 bytes. Do not return an unbounded bad key.
+        for (key,) in self.execute(
+            "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=256 "
+            "THEN CAST(id AS BLOB) END FROM records WHERE kind='blob' ORDER BY id"
+        ):
             checkpoint()
-            if kind not in KINDS:
-                raise LedgerError("INTEGRITY_FAILURE", "Stored record has an unknown kind.")
-            record = self._decode(raw)
-            if record.get(KINDS[kind][1]) != identity:
-                raise LedgerError("INTEGRITY_FAILURE", "Stored owned identity index differs from its immutable record.")
-            metadata[KINDS[kind][0]].append(record)
-        operations = []
+            yield key.decode("ascii") if key is not None and key.isascii() else None
+
+    def operation_records(self):
         for scope, kind, key, result_ref, raw in self.execute(
             "SELECT scope,kind,key,result_ref,data FROM operations"
         ):
@@ -339,9 +463,20 @@ class SQLiteStore:
                 record.get("idempotency_key"), record.get("result_ref")
             ):
                 raise LedgerError("INTEGRITY_FAILURE", "Stored operation index differs from its immutable record.")
-            operations.append(record)
+            yield record
+
+    def metadata(self):
+        metadata = empty_metadata()
+        for identity, kind, raw in self.execute("SELECT id,kind,data FROM records ORDER BY id"):
+            checkpoint()
+            if kind not in KINDS:
+                raise LedgerError("INTEGRITY_FAILURE", "Stored record has an unknown kind.")
+            record = self._decode(raw)
+            if record.get(KINDS[kind][1]) != identity:
+                raise LedgerError("INTEGRITY_FAILURE", "Stored owned identity index differs from its immutable record.")
+            metadata[KINDS[kind][0]].append(record)
         try:
-            metadata["idempotency_records"] = sorted(operations, key=lambda item: (
+            metadata["idempotency_records"] = sorted(self.operation_records(), key=lambda item: (
                 item["idempotency_scope_ref"], item["operation_kind"], item["idempotency_key"]))
         except (KeyError, TypeError) as error:
             raise LedgerError("INTEGRITY_FAILURE", "Stored operation metadata is invalid.") from error

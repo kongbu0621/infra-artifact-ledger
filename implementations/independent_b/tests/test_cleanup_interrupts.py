@@ -116,7 +116,10 @@ class CleanupInterruptTests(unittest.TestCase):
                                                    cleanup_after=after) as fault:
                                     caught = self.capture(self.reads()[index])
                                 self.assertEqual(fault.hit, 1)
-                                self.assertEqual(fault.cleanup_hits, 1)
+                                # Only a still-active read gets one more release
+                                # attempt. This fault persists across both calls.
+                                self.assertEqual(fault.cleanup_hits, 1 if after else 2)
+                                self.assertEqual(fault.real.in_transaction, not after)
                                 if isinstance(primary, Exception):
                                     self.assertIsInstance(caught, LedgerError)
                                     self.assertEqual((caught.code, caught.commit_state), ('IO_ERROR', 'not_applicable'))

@@ -4,7 +4,9 @@
 
 ## 1. 准备源码与目录
 
-以下步骤使用 Linux、Bash、Git 和 Python 3.11。Python 需要提供 `venv`、`pip` 和 `sqlite3`；其他已验证组合见[兼容表](COMPATIBILITY.md)。准备好公开仓库的 Git checkout：
+以下步骤使用 Linux、Bash、Git 和 Python 3.11。Python 需要提供 `venv`、`pip` 和 `sqlite3`；其他已验证组合见[兼容表](COMPATIBILITY.md)。初始化数据库以及用 CLI 发布文件时，需要可访问的 Linux `/proc/self/fd`，目标目录所在的本地文件系统须支持硬链接和目录同步。受限容器也需满足这些条件。
+
+准备好公开仓库的 Git checkout：
 
 ```bash
 git clone https://github.com/kongbu0621/infra-artifact-ledger.git /path/to/projects/infra-artifact-ledger

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from infra_artifact_ledger import LedgerError, initialize
+from infra_artifact_ledger import LedgerError, initialize, open as open_ledger
 from acceptance_helpers import ARTIFACT, SCOPE, append, create, encode
 
 
@@ -54,6 +54,69 @@ class ReadIntegrityTests(unittest.TestCase):
                 self.assertEqual(set(public.details), {"failures", "truncated"})
                 self.assertEqual(public.details["failures"][0]["location"], "metadata")
                 self.assertFalse(public.details["truncated"])
+
+    def test_broken_metadata_does_not_hide_damage_to_another_blob(self):
+        for suffix in ("good", "bad", "last"):
+            request, payloads = append(suffix, b"report")
+            self.ledger.execute(encode(request), payloads=payloads)
+        store = self.ledger._store
+        store.execute("UPDATE payloads SET data=? WHERE blob_ref='blob:quarterly-last'", (b"broken",))
+        for statement in (
+            "UPDATE operations SET data='{' WHERE kind='create_artifact'",
+            "UPDATE records SET data=CAST(x'ff' AS TEXT) WHERE id='blob:quarterly-bad'",
+            "INSERT INTO records VALUES(CAST(x'ff' AS TEXT),'blob','{}')",
+            "INSERT INTO records VALUES(x'616263','blob','{}')",
+        ):
+            with self.subTest(statement=statement):
+                # Each corrupt case starts with the same independently damaged payload.
+                original = self.path.read_bytes()
+                store.execute(statement)
+                before = self.path.read_bytes()
+                try:
+                    with patch.object(self.ledger, "_blob", wraps=self.ledger._blob) as checked:
+                        error = self.assert_error("INTEGRITY_FAILURE", self.ledger.verify)
+                    locations = {item["location"] for item in error.details["failures"]}
+                    self.assertIn("metadata", locations)
+                    self.assertIn("blob:quarterly-last", locations)
+                    self.assertNotIn("blob:quarterly-good", locations)
+                    self.assertFalse(error.details["truncated"])
+                    self.assertIn("blob:quarterly-good", [call.args[0]["blob_ref"] for call in checked.call_args_list])
+                    self.assertEqual(self.path.read_bytes(), before)
+                finally:
+                    self.ledger.close()
+                    self.path.write_bytes(original)
+                    self.ledger = open_ledger(self.path)
+                    store = self.ledger._store
+
+    def test_metadata_failure_keeps_the_report_limit_and_finishes_scanning(self):
+        for index in range(101):
+            request, payloads = append(str(index), b"x")
+            self.ledger.execute(encode(request), payloads=payloads)
+        store = self.ledger._store
+        store.execute("UPDATE operations SET data='{' WHERE kind='create_artifact'")
+        store.execute("UPDATE payloads SET data=x'00'")
+        for intact, truncated in ((2, False), (0, True)):
+            with self.subTest(intact=intact):
+                store.execute("UPDATE payloads SET data=CASE WHEN rowid<=? THEN x'78' ELSE x'00' END",
+                              (intact,))
+                before = self.path.read_bytes()
+                with patch.object(self.ledger, "_blob", wraps=self.ledger._blob) as checked:
+                    error = self.assert_error("INTEGRITY_FAILURE", self.ledger.verify)
+                self.assertEqual(checked.call_count, 101)
+                self.assertEqual(len(error.details["failures"]), 100)
+                self.assertIs(error.details["truncated"], truncated)
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_metadata_failure_does_not_mask_later_io_or_lock_errors(self):
+        request, payloads = append("v1", b"report")
+        self.ledger.execute(encode(request), payloads=payloads)
+        self.ledger._store.execute("UPDATE operations SET data='{'")
+        for native, code in ((sqlite3.SQLITE_IOERR_READ, "IO_ERROR"), (sqlite3.SQLITE_BUSY, "BUSY")):
+            error = sqlite3.OperationalError("payload read failed")
+            error.sqlite_errorcode = native
+            with self.subTest(code=code), patch.object(self.ledger, "_blob", side_effect=error):
+                self.assert_error(code, self.ledger.verify)
+        self.assertEqual(self.ledger.read_blob("blob:quarterly-v1"), b"report")
 
     def test_verify_corrupt_json_still_has_integrity_failure_details(self):
         self.ledger._store.execute("UPDATE records SET data='{' WHERE id=?", (ARTIFACT,))
@@ -123,6 +186,40 @@ class ReadIntegrityTests(unittest.TestCase):
         self.assert_error("INTEGRITY_FAILURE", lambda: self.ledger.get_operation(
             SCOPE, "create_artifact", "create-quarterly"
         ))
+
+    def test_identical_content_does_not_replace_a_version_or_create_read_receipts(self):
+        data = b"Main hall closed. Annex open."
+        for suffix, parents in (("v1", []), ("v2", ["version:quarterly-v1"])):
+            request, payloads = append(suffix, data, parents)
+            self.ledger.execute(encode(request), payloads=payloads)
+
+        before = self.ledger.verify()
+        self.assertEqual(before["counts"]["idempotency_records"], 3)
+        for suffix in ("v2", "v1"):
+            operation = self.ledger.get_operation(SCOPE, "append_version", "append-" + suffix)
+            version_id = "version:quarterly-" + suffix
+            self.assertEqual(operation["idempotency_record"]["result_ref"], version_id)
+            version = self.ledger.get_record("version", version_id)
+            self.assertEqual(operation["result"], version)
+            self.assertEqual(version["version_id"], version_id)
+            self.assertEqual(version["artifact_id"], ARTIFACT)
+            self.assertEqual(version["content_root_ref"], "root:quarterly-" + suffix)
+            root = self.ledger.get_record("content_root", version["content_root_ref"])
+            self.assertEqual(root["kind"], "blob")
+            self.assertEqual(root["blob_ref"], "blob:quarterly-" + suffix)
+            self.assertEqual(self.ledger.read_blob(root["blob_ref"]), data)
+        self.assert_error("INVALID_INPUT", lambda: self.ledger.get_operation(
+            SCOPE, "read_blob", "append-v1"
+        ))
+        self.assertEqual(self.ledger.verify(), before)
+
+        # The other Blob still matches the digest. Only the original reference is valid.
+        original = self.ledger.get_operation(SCOPE, "append_version", "append-v1")
+        self.ledger._store.execute("UPDATE payloads SET data=? WHERE blob_ref=?",
+                                   (b"?" * len(data), "blob:quarterly-v1"))
+        self.assertEqual(self.ledger.read_blob("blob:quarterly-v2"), data)
+        self.assert_error("INTEGRITY_FAILURE", lambda: self.ledger.read_blob("blob:quarterly-v1"))
+        self.assertEqual(self.ledger.get_operation(SCOPE, "append_version", "append-v1"), original)
 
     def test_metadata_queries_remain_available_when_only_payload_is_corrupt(self):
         request, payloads = append("v1", b"report")

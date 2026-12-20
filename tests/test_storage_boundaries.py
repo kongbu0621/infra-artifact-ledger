@@ -2,7 +2,10 @@
 
 from pathlib import Path
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -47,12 +50,12 @@ class StorageBoundaryTests(unittest.TestCase):
         real_link = os.link
         captured = {}
 
-        def competitor(source, target):
+        def competitor(source, target, **options):
             # Initialization has already built its own complete database, but
             # a different file reaches the public target before publication.
-            self.unrelated_database(target)
-            captured["bytes"] = Path(target).read_bytes()
-            return real_link(source, target)
+            self.unrelated_database(self.path)
+            captured["bytes"] = self.path.read_bytes()
+            return real_link(source, target, **options)
 
         with patch.object(sqlite_store.os, "link", side_effect=competitor):
             self.assert_error("IDENTITY_CONFLICT", lambda: initialize(self.path))
@@ -154,6 +157,102 @@ class StorageBoundaryTests(unittest.TestCase):
         self.assertEqual(sidecar.read_bytes(), hot_journal)
         self.assert_no_staging()
 
+    def test_replaced_private_stage_is_neither_published_nor_cleaned_up(self):
+        connect = sqlite3.connect
+        sync = sqlite_store._fsync_directory
+        for phase in ("built", "published"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(dir=self.root) as folder:
+                root = Path(folder)
+                path, other = root / "new", root / "existing"
+                with initialize(other) as ledger:
+                    ledger.execute(encode(create()))
+                image = other.read_bytes()
+                replaced = []
+
+                def swap():
+                    stage, = root.glob(".artifact-ledger-init-*/ledger.sqlite")
+                    other.replace(stage)
+                    replaced.append(stage)
+
+                class SwapOnClose(sqlite3.Connection):
+                    def close(self):
+                        super().close()
+                        swap()
+
+                def build(database, *args, **kwargs):
+                    if ".artifact-ledger-init-" in str(database):
+                        kwargs["factory"] = SwapOnClose
+                    return connect(database, *args, **kwargs)
+
+                def after_publish(directory):
+                    sync(directory)
+                    swap()
+
+                hook = (patch.object(sqlite3, "connect", side_effect=build) if phase == "built"
+                        else patch.object(sqlite_store, "_fsync_directory", side_effect=after_publish))
+                with hook:
+                    self.assert_error("IO_ERROR", lambda: initialize(path).close())
+                self.assertEqual(len(replaced), 1)
+                self.assertEqual(replaced[0].read_bytes(), image)
+                self.assertEqual(path.exists(), phase == "published")
+                if path.exists():
+                    with open_ledger(path) as ledger:
+                        self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+
+    def test_unreadable_sidecar_name_is_not_a_free_target(self):
+        inspect = os.lstat
+        for suffix in ("-journal", "-wal", "-shm"):
+            with self.subTest(suffix=suffix):
+                target = self.root / ("check" + suffix)
+
+                def fail(path, *args, **kwargs):
+                    if os.fspath(path) == str(target) + suffix:
+                        raise PermissionError("cannot check recovery file")
+                    return inspect(path, *args, **kwargs)
+
+                with patch.object(os, "lstat", side_effect=fail):
+                    self.assert_error("IO_ERROR", lambda: initialize(target).close())
+                self.assertFalse(target.exists())
+                self.assert_no_staging()
+
+    def test_replacement_at_sqlite_reopen_keeps_hot_journal(self):
+        donor = self.root / "donor"
+        replacement = self.root / "other"
+        sidecar = Path(str(self.path) + "-journal")
+        with initialize(donor) as ledger:
+            ledger.execute(encode(create()))
+        db = sqlite3.connect(donor, isolation_level=None)
+        try:
+            db.execute("PRAGMA cache_size=1")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE records SET data=zeroblob(100000)")
+            hot = Path(str(donor) + "-journal").read_bytes()
+            self.assertEqual(hot[:8], bytes.fromhex("d9d505f920a163d7"))
+            image = donor.read_bytes()
+        finally:
+            db.close()
+        replacement.write_bytes(image)
+        connect = sqlite3.connect
+        opened = []
+
+        def replace(database, *args, **kwargs):
+            if str(database) != self.path.as_uri() + "?mode=rw":
+                return connect(database, *args, **kwargs)
+            replacement.replace(self.path)
+            sidecar.write_bytes(hot)
+            opened.append(connect(database, *args, **kwargs))
+            return opened[-1]
+
+        with patch.object(sqlite3, "connect", side_effect=replace):
+            self.assert_error("IO_ERROR", lambda: initialize(self.path).close())
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+        self.assertTrue(sidecar.exists(), "reopened a different database and consumed its journal")
+        self.assertEqual(sidecar.read_bytes(), hot)
+        self.assertEqual(self.path.read_bytes(), image)
+        self.assert_no_staging()
+
     def test_legitimate_writer_journal_after_publication_is_not_removed(self):
         sync = sqlite_store._fsync_directory
         ready, release = threading.Event(), threading.Event()
@@ -242,30 +341,30 @@ class StorageBoundaryTests(unittest.TestCase):
 
     def test_cleanup_failure_does_not_replace_publication_conflict(self):
         real_link = os.link
-        cleanup = tempfile.TemporaryDirectory.cleanup
+        cleanup = Path.rmdir
 
-        def competitor(source, target):
-            Path(target).write_bytes(b"other owner's file")
-            return real_link(source, target)
+        def competitor(source, target, **options):
+            self.path.write_bytes(b"other owner's file")
+            return real_link(source, target, **options)
 
         def cleanup_then_fail(temporary):
             cleanup(temporary)
             raise OSError("cleanup failure")
 
         with patch.object(sqlite_store.os, "link", side_effect=competitor), \
-                patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup_then_fail):
+                patch.object(Path, "rmdir", cleanup_then_fail):
             self.assert_error("IDENTITY_CONFLICT", lambda: initialize(self.path))
         self.assertEqual(self.path.read_bytes(), b"other owner's file")
         self.assert_no_staging()
 
     def test_cleanup_failure_after_publication_preserves_complete_target(self):
-        cleanup = tempfile.TemporaryDirectory.cleanup
+        cleanup = Path.rmdir
 
         def cleanup_then_fail(temporary):
             cleanup(temporary)
             raise OSError("cleanup failure")
 
-        with patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup_then_fail):
+        with patch.object(Path, "rmdir", cleanup_then_fail):
             self.assert_error("IO_ERROR", lambda: initialize(self.path))
         with open_ledger(self.path) as ledger:
             self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
@@ -307,6 +406,418 @@ class StorageBoundaryTests(unittest.TestCase):
             self.assert_error("INTEGRITY_FAILURE", lambda: initialize(self.path))
         self.assertFalse(self.path.exists())
         self.assert_no_staging()
+
+    def test_open_keeps_the_requested_path_bound_through_preflight_and_transactions(self):
+        for parent in (False, True):
+            for timing in ("preflight", "read", "write"):
+                with self.subTest(parent=parent, timing=timing):
+                    root = self.root / f"{parent}-{timing}"
+                    left, right, alias = root / "old", root / "new", root / "current"
+                    left.mkdir(parents=True)
+                    right.mkdir()
+                    for directory in (left, right):
+                        initialize(directory / "db").close()
+                    path = alias / "db" if parent else alias
+
+                    def point_to(directory):
+                        alias.unlink(missing_ok=True)
+                        alias.symlink_to(directory if parent else directory / "db")
+
+                    point_to(left)
+                    if timing == "preflight":
+                        run = subprocess.run
+
+                        def move(*args, **kwargs):
+                            result = run(*args, **kwargs)
+                            point_to(right)
+                            return result
+
+                        with patch.object(subprocess, "run", side_effect=move):
+                            self.assert_error("IO_ERROR", lambda: open_ledger(path).close())
+                    else:
+                        with open_ledger(path) as ledger:
+                            point_to(right)
+                            if timing == "read":
+                                self.assert_error("IO_ERROR", ledger.verify)
+                            else:
+                                with self.assertRaises(LedgerError) as caught:
+                                    ledger.execute(encode(create()))
+                                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                                 ("IO_ERROR", "not_committed"))
+                            point_to(left)
+                            self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+                            self.assertFalse(ledger.execute(encode(create()))["replayed"])
+                    with open_ledger(right / "db") as other:
+                        self.assertEqual(other.verify()["counts"]["artifacts"], 0)
+                    with open_ledger(left / "db") as original:
+                        self.assertEqual(original.verify()["counts"]["artifacts"], int(timing != "preflight"))
+
+    def test_initialization_links_the_built_database_not_a_replacement(self):
+        link = os.link
+        for keep in (True, False):
+            with self.subTest(keep=keep):
+                root = self.root / str(keep)
+                root.mkdir()
+                target, saved = root / "db", root / "saved"
+                replaced = []
+
+                def switch(src, dst, **options):
+                    stage, = root.glob(".artifact-ledger-init-*/ledger.sqlite")
+                    if keep:
+                        stage.rename(saved)
+                    else:
+                        stage.unlink()
+                    stage.write_bytes(b"other file")
+                    replaced.append(stage)
+                    return link(src, dst, **options)
+
+                with patch.object(os, "link", side_effect=switch):
+                    with self.assertRaises(LedgerError) as caught:
+                        initialize(target).close()
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ("IO_ERROR", "not_applicable"))
+                self.assertEqual(replaced[0].read_bytes(), b"other file")
+                self.assertEqual(target.exists(), keep)
+                if keep:
+                    self.assertTrue(target.samefile(saved))
+                    with open_ledger(target) as ledger:
+                        self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+
+    def test_open_keeps_the_original_journal_directory_before_recovery(self):
+        live, saved = self.root / "live", self.root / "saved"
+        live.mkdir()
+        path, journal = live / "db", live / "db-journal"
+        initialize(path).close()
+        db = sqlite3.connect(path, isolation_level=None)
+        try:
+            db.execute("PRAGMA cache_size=1")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE pending(data BLOB)")
+            db.execute("INSERT INTO pending VALUES(zeroblob(100000))")
+            image, hot = path.read_bytes(), journal.read_bytes()
+            self.assertEqual(hot[:8], bytes.fromhex("d9d505f920a163d7"))
+        finally:
+            db.close()
+        path.write_bytes(image)
+        run = subprocess.run
+
+        def move_after_header(*args, **kwargs):
+            result = run(*args, **kwargs)
+            live.rename(saved)
+            live.mkdir()
+            os.link(saved / "db", path)
+            journal.write_bytes(hot)
+            return result
+
+        with patch.object(subprocess, "run", side_effect=move_after_header):
+            with self.assertRaises(LedgerError) as caught:
+                open_ledger(path).close()
+        self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                         ("IO_ERROR", "not_applicable"))
+        self.assertTrue(path.samefile(saved / "db"))
+        self.assertEqual(path.read_bytes(), image)
+        self.assertEqual(journal.read_bytes(), hot)
+        # Deliberately select the new location. Its own recovery must still work.
+        (saved / "db").unlink()
+        with open_ledger(path) as recovered:
+            self.assertEqual(recovered.verify()["counts"]["artifacts"], 0)
+        self.assertFalse(journal.exists())
+
+    def test_same_name_and_main_file_do_not_authorize_a_new_journal_directory(self):
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                live, saved = self.root / str(fresh), self.root / ("old-" + str(fresh))
+                live.mkdir()
+                path = live / "db"
+                if not fresh:
+                    initialize(path).close()
+                with (initialize if fresh else open_ledger)(path) as ledger:
+                    live.rename(saved)
+                    live.mkdir()
+                    os.link(saved / "db", path)
+                    self.assertTrue(path.samefile(saved / "db"))
+                    trace = []
+                    db = ledger._store.connection
+                    db.set_trace_callback(trace.append)
+                    try:
+                        with self.assertRaises(LedgerError) as read:
+                            ledger.verify()
+                        with self.assertRaises(LedgerError) as write:
+                            ledger.execute(encode(create()))
+                    finally:
+                        db.set_trace_callback(None)
+                    self.assertEqual((read.exception.code, read.exception.commit_state),
+                                     ("IO_ERROR", "not_applicable"))
+                    self.assertEqual((write.exception.code, write.exception.commit_state),
+                                     ("IO_ERROR", "not_committed"))
+                    self.assertEqual(trace, [])
+                    path.unlink()
+                    live.rmdir()
+                    saved.rename(live)
+                    self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+                    self.assertFalse(ledger.execute(encode(create()))["replayed"])
+
+    def test_directory_switch_at_transaction_end_retains_the_durable_outcome(self):
+        for action in ("read", "write", "replay"):
+            with self.subTest(action=action):
+                root = self.root / action
+                left, right, alias = root / "left", root / "right", root / "current"
+                for directory in (left, right):
+                    directory.mkdir(parents=True)
+                    initialize(directory / "db").close()
+                alias.symlink_to(left, target_is_directory=True)
+                request = create()
+                raw = encode(request)
+                boundary = "COMMIT" if action == "write" else "ROLLBACK"
+                seen = []
+
+                def switch(sql):
+                    if sql == boundary:
+                        alias.unlink()
+                        alias.symlink_to(right, target_is_directory=True)
+                        seen.append(sql)
+
+                with open_ledger(alias / "db") as ledger:
+                    first = ledger.execute(raw) if action == "replay" else None
+                    db = ledger._store.connection
+                    db.set_trace_callback(switch)
+                    try:
+                        with self.assertRaises(LedgerError) as caught:
+                            ledger.verify() if action == "read" else ledger.execute(raw)
+                    finally:
+                        db.set_trace_callback(None)
+                    self.assertEqual(seen, [boundary])
+                    self.assertFalse(db.in_transaction)
+                    error = caught.exception
+                    state = "not_applicable" if action == "read" else "committed"
+                    self.assertEqual((error.code, error.commit_state), ("IO_ERROR", state))
+                with open_ledger(right / "db") as replacement:
+                    self.assertEqual(replacement.verify()["counts"]["artifacts"], 0)
+                with open_ledger(left / "db") as original:
+                    self.assertEqual(original.verify()["counts"]["artifacts"], int(action != "read"))
+                    if action != "read":
+                        keys = ("idempotency_scope_ref", "operation_kind", "idempotency_key")
+                        lookup = original.get_operation(*(request[key] for key in keys))
+                        record = lookup["idempotency_record"]
+                        for key in (*keys, "result_ref", "recorded_at"):
+                            self.assertEqual(error.details[key], record[key])
+                        retried = original.execute(raw)
+                        self.assertTrue(retried["replayed"])
+                        self.assertEqual(retried["recorded_at"], record["recorded_at"])
+                        if first is not None:
+                            self.assertEqual(retried, dict(first, replayed=True))
+
+    def test_same_main_file_does_not_allow_switching_the_journal_directory(self):
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh):
+                root = self.root / str(fresh)
+                left, right, alias = root / "left", root / "right", root / "current"
+                left.mkdir(parents=True)
+                right.mkdir()
+                alias.symlink_to(left, target_is_directory=True)
+                if not fresh:
+                    initialize(left / "db").close()
+                with (initialize if fresh else open_ledger)(alias / "db") as ledger:
+                    os.link(left / "db", right / "db")
+                    alias.unlink()
+                    alias.symlink_to(right, target_is_directory=True)
+                    self.assertTrue((alias / "db").samefile(left / "db"))
+                    with self.assertRaises(LedgerError) as caught:
+                        ledger.verify()
+                    self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                     ("IO_ERROR", "not_applicable"))
+                    with self.assertRaises(LedgerError) as caught:
+                        ledger.execute(encode(create()))
+                    self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                     ("IO_ERROR", "not_committed"))
+                    alias.unlink()
+                    alias.symlink_to(left, target_is_directory=True)
+                    self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+
+    def test_directory_switch_during_transaction_preserves_commit_state(self):
+        for action, state in (("read", "not_applicable"), ("write", "not_committed"), ("replay", "committed")):
+            with self.subTest(action=action):
+                root = self.root / action
+                original, replacement, alias = root / "original", root / "replacement", root / "alias"
+                for directory in (original, replacement):
+                    directory.mkdir(parents=True)
+                    initialize(directory / "db").close()
+                alias.symlink_to(original, target_is_directory=True)
+                with open_ledger(alias / "db") as ledger:
+                    request = encode(create())
+                    first = ledger.execute(request) if action == "replay" else None
+                    db = ledger._store.connection
+                    switched = []
+
+                    def switch(sql):
+                        if not switched and sql.startswith("INSERT" if action == "write" else "SELECT"):
+                            alias.unlink()
+                            alias.symlink_to(replacement, target_is_directory=True)
+                            switched.append(sql)
+
+                    db.set_trace_callback(switch)
+                    try:
+                        with self.assertRaises(LedgerError) as caught:
+                            ledger.verify() if action == "read" else ledger.execute(request)
+                    finally:
+                        db.set_trace_callback(None)
+                    self.assertEqual(len(switched), 1)
+                    error = caught.exception
+                    self.assertEqual((error.code, error.commit_state), ("IO_ERROR", state))
+                    self.assertFalse(db.in_transaction)
+                    alias.unlink()
+                    alias.symlink_to(original, target_is_directory=True)
+                    if first is not None:
+                        self.assertEqual(error.details["result_ref"], first["result_ref"])
+                        self.assertEqual(error.details["recorded_at"], first["recorded_at"])
+                        self.assertEqual(ledger.execute(request), dict(first, replayed=True))
+                    else:
+                        self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+                        self.assertFalse(ledger.execute(request)["replayed"])
+                with open_ledger(replacement / "db") as other:
+                    self.assertEqual(other.verify()["counts"]["artifacts"], 0)
+
+    def test_each_transaction_checks_new_sidecars_and_main_file_replacement(self):
+        for write in (False, True):
+            for suffix, code in (("-wal", "UNSUPPORTED_PROFILE"), ("-shm", "UNSUPPORTED_PROFILE"),
+                                 ("-journal", "INTEGRITY_FAILURE"), ("", "IO_ERROR")):
+                with self.subTest(write=write, suffix=suffix):
+                    path = self.root / ("db-" + str(write) + suffix + ".sqlite")
+                    saved = self.root / "original"
+                    entry = Path(str(path) + suffix)
+                    with initialize(path) as ledger:
+                        before = path.read_bytes()
+                        if not suffix:
+                            path.rename(saved)
+                            path.write_bytes(before)
+                        elif suffix == "-journal":
+                            entry.symlink_to("missing")
+                        else:
+                            entry.write_bytes(b"x" * 4096)
+                        try:
+                            with self.assertRaises(LedgerError) as caught:
+                                if write:
+                                    ledger.execute(encode(create()))
+                                else:
+                                    ledger.verify()
+                            self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                             (code, "not_committed" if write else "not_applicable"))
+                            self.assertEqual(path.read_bytes(), before)
+                            if suffix == "-journal":
+                                self.assertEqual(os.readlink(entry), "missing")
+                            elif suffix:
+                                self.assertEqual(entry.read_bytes(), b"x" * 4096)
+                        finally:
+                            if suffix:
+                                entry.unlink(missing_ok=True)
+                            else:
+                                saved.replace(path)
+                        self.assertFalse(ledger.execute(encode(create()))["replayed"])
+
+    def test_header_failure_cannot_fall_back_to_sqlite(self):
+        initialize(self.path).close()
+        before = self.path.read_bytes()
+        for failure in (OSError("spawn"), subprocess.TimeoutExpired("header", 5),
+                        subprocess.CalledProcessError(1, "header"), None):
+            with self.subTest(failure=failure):
+                with patch.object(subprocess, "run", side_effect=failure,
+                                  return_value=subprocess.CompletedProcess([], 0, b"{}")), \
+                        patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                    self.assert_error("IO_ERROR", lambda: open_ledger(self.path).close())
+                    connect.assert_not_called()
+                self.assertEqual(self.path.read_bytes(), before)
+        with open_ledger(self.path) as ledger:
+            self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+
+    def test_open_preserves_foreign_hot_journal_and_recovers_own(self):
+        for own in (False, True):
+            with self.subTest(own=own):
+                path = self.root / ("own" if own else "foreign")
+                if own:
+                    initialize(path).close()
+                else:
+                    with sqlite3.connect(path) as db:
+                        db.execute("CREATE TABLE ledger_format(profile TEXT)")
+                        db.execute("INSERT INTO ledger_format VALUES ('foreign')")
+                    db.close()
+                stable = path.read_bytes()
+                child = subprocess.run([sys.executable, "-IB", "-c", """
+import os, signal, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE ledger_format SET profile=zeroblob(100000)")
+os.kill(os.getpid(), signal.SIGKILL)
+""", path], timeout=10)
+                self.assertEqual(child.returncode, -signal.SIGKILL)
+                journal = self.root / (path.name + "-journal")
+                image, hot = path.read_bytes(), journal.read_bytes()
+                self.assertNotEqual(image, stable)
+                self.assertEqual(hot[:8], bytes.fromhex("d9d505f920a163d7"))
+                if own:
+                    with open_ledger(path) as ledger:
+                        self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+                    self.assertEqual(path.read_bytes(), stable)
+                    self.assertFalse(journal.exists())
+                else:
+                    self.assert_error("UNSUPPORTED_VERSION", lambda: open_ledger(path))
+                    self.assertTrue(journal.exists(), "foreign hot journal was consumed")
+                    self.assertEqual((path.read_bytes(), journal.read_bytes()), (image, hot))
+
+    def test_open_rejects_wal_before_implicit_checkpoint(self):
+        initialize(self.path).close()
+        subprocess.run([sys.executable, "-IB", "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("UPDATE ledger_format SET version=2")
+os._exit(0)
+""", self.path], check=True, timeout=10)
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        self.assertGreater(len(before[self.path.name + "-wal"]), 32)
+        self.assert_error("UNSUPPORTED_PROFILE", lambda: open_ledger(self.path).close())
+        self.assertEqual({p.name: p.read_bytes() for p in self.root.iterdir()}, before)
+
+    def test_open_checks_sidecars_before_and_after_sqlite_connect(self):
+        initialize(self.path).close()
+        connect = sqlite3.connect
+        for suffix, code in (("-wal", "UNSUPPORTED_PROFILE"), ("-shm", "UNSUPPORTED_PROFILE"),
+                             ("-journal", "INTEGRITY_FAILURE")):
+            for late in (False, True):
+                with self.subTest(suffix=suffix, late=late):
+                    sidecar = self.root / (self.path.name + suffix)
+                    def attach(*args, **kwargs):
+                        db = connect(*args, **kwargs)
+                        if late:
+                            sidecar.symlink_to("missing")
+                        return db
+                    if not late:
+                        sidecar.symlink_to("missing")
+                    try:
+                        with patch.object(sqlite3, "connect", side_effect=attach) as opened:
+                            self.assert_error(code, lambda: open_ledger(self.path).close())
+                            self.assertEqual(opened.call_count, int(late))
+                        self.assertEqual(os.readlink(sidecar), "missing")
+                    finally:
+                        sidecar.unlink(missing_ok=True)
+
+    def test_write_rechecks_format_under_lock_before_inserting(self):
+        with initialize(self.path) as ledger:
+            db = sqlite3.connect(self.path, isolation_level=None)
+            try:
+                db.execute("CREATE TRIGGER skip BEFORE INSERT ON operations BEGIN SELECT RAISE(IGNORE); END")
+                with self.assertRaises(LedgerError) as failure:
+                    ledger.execute(encode(create()))
+                self.assertEqual((failure.exception.code, failure.exception.commit_state),
+                                 ("UNSUPPORTED_VERSION", "not_committed"))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM records").fetchone(), (0,))
+                db.execute("DROP TRIGGER skip")
+            finally:
+                db.close()
+            first = ledger.execute(encode(create()))
+            self.assertFalse(first["replayed"])
+        with open_ledger(self.path) as ledger:
+            self.assertEqual(ledger.execute(encode(create())), dict(first, replayed=True))
 
     def test_foreign_schema_objects_and_missing_constraints_are_rejected(self):
         mutations = {

@@ -70,19 +70,22 @@ class Ledger:
     def _end_view(self, *, read_failed=False):
         try:
             self._db.execute('ROLLBACK')
-        except sqlite3.Error as error:
-            # Retry only release of our own, still-active read transaction.
-            # Never repeat a query or swallow the original SQLite failure.
-            code = getattr(error, 'sqlite_errorcode', 0) & 255
-            if code in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_ABORT, sqlite3.SQLITE_AUTH):
-                try:
-                    if self._db.in_transaction:
-                        self._db.execute('ROLLBACK')
-                except BaseException:
-                    BaseException.add_note(error, 'Read lock release failed; close the handle.')
-                else:
-                    if read_failed:
-                        return  # The primary error survives; cleanup is complete.
+        except (sqlite3.Error, OSError, KeyboardInterrupt, SystemExit) as error:
+            if isinstance(error, sqlite3.Error):
+                code = getattr(error, 'sqlite_errorcode', 0) & 255
+                if code not in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_ABORT, sqlite3.SQLITE_AUTH):
+                    raise  # Do not retry a storage failure.
+            # The interruption can precede SQLite's call (e.g. Ctrl-C), or
+            # follow a completed rollback. Retry only an outstanding release,
+            # never the query. _view owns this transaction.
+            try:
+                if self._db.in_transaction:
+                    self._db.execute('ROLLBACK')
+            except BaseException:
+                BaseException.add_note(error, 'Read lock release failed; close the handle.')
+            else:
+                if read_failed:
+                    return  # The primary read error survives.
             raise
 
     @contextmanager

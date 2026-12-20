@@ -1,5 +1,4 @@
 """Exercise real file/directory handles through B's public storage paths."""
-import builtins
 import json
 import os
 from pathlib import Path
@@ -7,7 +6,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from infra_artifact_ledger import LedgerError, cli, initialize, open as open_ledger, storage
 from test_public_contract import append, create, wire
@@ -137,13 +136,17 @@ class NestedCleanupTests(unittest.TestCase):
                         def wrap(real):
                             method = {'init': 'fileno', 'open': 'execute', 'publish': 'read'}[operation]
                             fault = FileFault(real, method, primary, cleanup)
+                            if operation == 'init' and primary is not None:
+                                # Establish ownership before failing the fsync
+                                # descriptor lookup on the same open file.
+                                fault.fileno = Mock(side_effect=[real.fileno(), primary])
                             captured.append(fault)
                             return fault
                         # The header descriptor now lives in a child. Inject
                         # the caller's read/close failures on its real SQLite
                         # connection, the remaining owned handle on open.
                         module, name, original = {
-                            'init': (storage, 'open', builtins.open),
+                            'init': (tempfile, 'NamedTemporaryFile', tempfile.NamedTemporaryFile),
                             'open': (storage.sqlite3, 'connect', sqlite3.connect),
                             'publish': (storage.os, 'fdopen', os.fdopen),
                         }[operation]

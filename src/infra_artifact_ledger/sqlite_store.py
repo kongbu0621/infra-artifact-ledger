@@ -50,18 +50,32 @@ def _close_after_failure(connection, error):
 
 
 @contextmanager
-def _staging_directory(parent):
-    temporary = tempfile.TemporaryDirectory(prefix=".artifact-ledger-init-", dir=parent)
+def _staged_database(parent):
+    # Only remove the file we created. Recursive cleanup could delete a
+    # replacement or unexpected recovery files after a failed build.
+    directory = Path(tempfile.mkdtemp(prefix=".artifact-ledger-init-", dir=parent))
+    staged = directory / "ledger.sqlite"
+    identity = primary = None
     try:
-        yield Path(temporary.name)
-    except BaseException as error:
+        fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
-            temporary.cleanup()
-        except BaseException:
-            BaseException.add_note(error, "Private initialization directory cleanup also failed.")
+            identity = os.fstat(fd)
+        finally:
+            os.close(fd)
+        yield staged, identity
+    except BaseException as error:
+        primary = error
         raise
-    else:
-        temporary.cleanup()
+    finally:
+        try:
+            if identity is not None:
+                _same_file(staged, identity)
+                staged.unlink()
+            directory.rmdir()
+        except BaseException:
+            if primary is None:
+                raise
+            BaseException.add_note(primary, "Private initialization directory cleanup also failed.")
 
 
 @lru_cache(maxsize=1)
@@ -92,7 +106,7 @@ def _fsync_directory(path):
 def _same_file(path, expected):
     current = path.stat(follow_symlinks=False)
     if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
-        raise LedgerError("IO_ERROR", "The newly published database path was replaced.")
+        raise LedgerError("IO_ERROR", "The database path was replaced during initialization.")
 
 
 def _require_new_target(target):
@@ -100,8 +114,13 @@ def _require_new_target(target):
     # created main file beside an old hot journal could consume or remove that
     # unrelated recovery evidence. This initializer does not perform recovery.
     for candidate in (target, *(Path(str(target) + suffix) for suffix in ("-journal", "-wal", "-shm"))):
-        if os.path.lexists(candidate):
-            raise LedgerError("IDENTITY_CONFLICT", "Database target or SQLite sidecar already exists; it will not be overwritten.")
+        # Only a missing entry establishes that the name is available.
+        # lexists() would also suppress I/O and permission errors.
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        raise LedgerError("IDENTITY_CONFLICT", "Database target or SQLite sidecar already exists; it will not be overwritten.")
 
 
 def reference_rows(kind, record):
@@ -161,7 +180,7 @@ class SQLiteStore:
         self.closed = False
 
     @classmethod
-    def connect(cls, path, *, create=False):
+    def connect(cls, path, *, create=False, published_stat=None):
         target = _path(path)
         if create:
             return cls._initialize(target)
@@ -172,6 +191,10 @@ class SQLiteStore:
             # URI mode=rw avoids implicitly creating a database after a race.
             connection = sqlite3.connect(target.as_uri() + "?mode=rw", uri=True,
                                          timeout=5.0, isolation_level=None)
+            # A first read can roll back a hot journal. Check the published
+            # identity again after opening, before SQLite reads any pages.
+            if published_stat is not None:
+                _same_file(target, published_stat)
             store = cls(connection)
             store.execute("PRAGMA foreign_keys=ON")
             store.execute("PRAGMA busy_timeout=5000")
@@ -191,13 +214,11 @@ class SQLiteStore:
         # Build in an owned directory on the same filesystem. No SQLite
         # initialization statement ever runs against the public target path.
         _require_new_target(target)
-        with _staging_directory(target.parent) as directory:
-            staged = directory / "ledger.sqlite"
-            fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
+        with _staged_database(target.parent) as (staged, published_stat):
             connection = sqlite3.connect(staged.as_uri() + "?mode=rw", uri=True,
                                          timeout=5.0, isolation_level=None)
             try:
+                _same_file(staged, published_stat)
                 store = cls(connection)
                 store.execute("PRAGMA foreign_keys=ON")
                 store.execute("PRAGMA journal_mode=DELETE")
@@ -214,13 +235,16 @@ class SQLiteStore:
                 raise
             else:
                 connection.close()
-            fd = os.open(staged, os.O_RDONLY)
+            _same_file(staged, published_stat)
+            fd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
+                if not os.path.samestat(os.fstat(fd), published_stat):
+                    raise LedgerError("IO_ERROR", "Staged database was replaced before sync.")
                 os.fsync(fd)
-                published_stat = os.fstat(fd)
             finally:
                 os.close(fd)
             _require_new_target(target)
+            _same_file(staged, published_stat)
             try:
                 os.link(staged, target)
             except FileExistsError as error:
@@ -230,7 +254,7 @@ class SQLiteStore:
             # may already have opened or replaced it.
             _fsync_directory(target.parent)
         _same_file(target, published_stat)
-        result = cls.connect(target)
+        result = cls.connect(target, published_stat=published_stat)
         try:
             _same_file(target, published_stat)
         except BaseException as error:

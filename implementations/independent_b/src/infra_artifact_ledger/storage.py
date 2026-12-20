@@ -57,11 +57,15 @@ def _require_same_file(path, expected):
         raise OSError('database path was replaced')
 
 
-def _check_header(path):
+def _check_header(path, expected):
     # SQLite could recover a foreign hot journal even on the first PRAGMA.
     # Closing a raw descriptor here would drop this process's POSIX locks
     # on the file, including locks held by another live SQLite connection.
     info = path.lstat()
+    # On initial publication the file identity is already known. Never
+    # adopt a replacement as the baseline for header inspection or recovery.
+    if expected is not None and not os.path.samestat(info, expected):
+        raise OSError('published database was replaced')
     c.require(stat.S_ISREG(info.st_mode), 'database must be a regular file')
     c.require(info.st_size >= 100, 'short database header', 'UNSUPPORTED_VERSION')
     if not sys.executable:
@@ -85,8 +89,8 @@ def _check_header(path):
     return info
 
 
-def connect(path):
-    info = _check_header(path)
+def connect(path, expected=None):
+    info = _check_header(path, expected)
     # A competing writer briefly takes a shared lock before it can reserve
     # the database. Give COMMIT time to outlast that lock without replaying.
     db = sqlite3.connect(path.as_uri() + '?mode=rw',
@@ -161,29 +165,34 @@ def initialize_connection(path):
     primary = None
     try:
         _require_unused(path)
-        fd, stage = tempfile.mkstemp(prefix='.ledger-b-', dir=path.parent)
-        os.close(fd)
-        db = sqlite3.connect(stage, isolation_level=None)
-        try:
-            db.execute('PRAGMA synchronous=FULL')
-            db.executescript('BEGIN IMMEDIATE;' + SCHEMA
-                + f'PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version=1; COMMIT;')
-        except BaseException as exc:
-            _close_after_failure(db, exc)
-            raise
-        else:
-            db.close()
-        with _closing(open(stage, 'rb')) as source:
-            os.fsync(source.fileno())
+        # Keep the original descriptor through the build. Reopening the
+        # staging name for fsync could silently adopt another database.
+        with _closing(tempfile.NamedTemporaryFile(
+                prefix='.ledger-b-', dir=path.parent, delete=False)) as source:
             built = os.fstat(source.fileno())
+            stage = Path(source.name)
+            _require_same_file(stage, built)
+            db = sqlite3.connect(stage.as_uri() + '?mode=rw', uri=True, isolation_level=None)
+            try:
+                _require_same_file(stage, built)
+                db.execute('PRAGMA synchronous=FULL')
+                db.executescript('BEGIN IMMEDIATE;' + SCHEMA
+                    + f'PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version=1; COMMIT;')
+            except BaseException as exc:
+                _close_after_failure(db, exc)
+                raise
+            else:
+                db.close()
+            os.fsync(source.fileno())
         # Recheck after the build. A journal created *after* publication
         # may belong to a legitimate writer on the new database.
         _require_unused(path)
+        _require_same_file(stage, built)
         os.link(stage, path)
         published = True
         sync_directory(path.parent)
         _require_same_file(path, built)
-        opened = connect(path)
+        opened = connect(path, built)
     except FileExistsError as exc:
         primary = c.LedgerError('IDENTITY_CONFLICT', 'database target exists')
         raise primary from exc
@@ -197,11 +206,13 @@ def initialize_connection(path):
     finally:
         if stage is not None:
             try:
-                _remove_stage(stage, primary)
+                _remove_stage(stage, primary, built)
             except BaseException as exc:
                 # A failed finally prevents the caller receiving this handle.
                 if opened is not None:
                     _close_after_failure(opened, exc)
+                    if isinstance(exc, c.LedgerError):
+                        exc.details = {'target_published': True}
                 raise
     # The published name must still designate the file we built, including
     # after a concurrent rename during reopen or staging-link removal.
@@ -277,8 +288,10 @@ def publish(path, raw):
             _remove_stage(stage, primary)
 
 
-def _remove_stage(path, primary=None):
+def _remove_stage(path, primary=None, expected=None):
     try:
+        if expected is not None:
+            _require_same_file(path, expected)
         os.unlink(path)
     except BaseException as exc:
         if primary is not None:

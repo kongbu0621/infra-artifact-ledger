@@ -146,6 +146,87 @@ class StorageCleanupTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), expected)
                 self.assertFalse(list(self.root.glob('.ledger-b-*')))
 
+    def test_replacement_at_reopen_cannot_supply_a_new_header_baseline(self):
+        path = self.root / 'published'
+        other = self.root / 'other'
+        sidecar = self.root / 'published-journal'
+        donor = self.root / 'donor'
+        initialize(donor).close()
+        db = sqlite3.connect(donor, isolation_level=None)
+        try:
+            db.execute('PRAGMA cache_size=1')
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('UPDATE b_format SET name=zeroblob(100000)')
+            hot = (self.root / 'donor-journal').read_bytes()
+            self.assertEqual(hot[:8], bytes.fromhex('d9d505f920a163d7'))
+            image = donor.read_bytes()
+        finally:
+            db.close()
+        other.write_bytes(image)
+        connect = storage.connect
+
+        def replace(*args, **kwargs):
+            other.replace(path)
+            sidecar.write_bytes(hot)
+            return connect(*args, **kwargs)
+
+        with patch.object(storage, 'connect', side_effect=replace):
+            with self.assertRaises(LedgerError) as caught:
+                initialize(path).close()
+        self.assertEqual((caught.exception.code, caught.exception.commit_state, caught.exception.details),
+                         ('IO_ERROR', 'not_applicable', {'target_published': True}))
+        self.assertTrue(sidecar.exists(), 'reopened a different database and consumed its journal')
+        self.assertEqual(sidecar.read_bytes(), hot)
+        self.assertEqual(path.read_bytes(), image)
+        self.assertFalse(list(self.root.glob('.ledger-b-*')))
+
+    def test_replaced_stage_is_neither_published_nor_unlinked(self):
+        for phase in ('built', 'cleanup'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(dir=self.root) as folder:
+                root = Path(folder)
+                path = root / 'new'
+                other = root / 'existing'
+                with initialize(other) as ledger:
+                    ledger.execute(wire(create()))
+                saved = other.read_bytes()
+                replaced = []
+
+                def swap():
+                    stage, = root.glob('.ledger-b-*')
+                    other.replace(stage)
+                    replaced.append(stage)
+
+                class SwapOnClose(sqlite3.Connection):
+                    def close(self):
+                        super().close()
+                        swap()
+
+                connect = sqlite3.connect
+                remove = storage._remove_stage
+
+                def build(*args, **kwargs):
+                    if not replaced:
+                        kwargs['factory'] = SwapOnClose
+                    return connect(*args, **kwargs)
+
+                def cleanup(*args, **kwargs):
+                    swap()
+                    return remove(*args, **kwargs)
+
+                hook = (patch.object(sqlite3, 'connect', side_effect=build) if phase == 'built'
+                        else patch.object(storage, '_remove_stage', side_effect=cleanup))
+                with hook, self.assertRaises(LedgerError) as caught:
+                    initialize(path).close()
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ('IO_ERROR', 'not_applicable'))
+                self.assertEqual(caught.exception.details, {'target_published': phase == 'cleanup'})
+                self.assertEqual(len(replaced), 1)
+                self.assertEqual(replaced[0].read_bytes(), saved)
+                self.assertEqual(path.exists(), phase == 'cleanup')
+                if path.exists():
+                    with open_ledger(path) as ledger:
+                        self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
+
     def test_header_inspection_failure_never_falls_back_to_sqlite(self):
         path = self.root / 'original'
         initialize(path).close()
@@ -279,8 +360,8 @@ class StorageCleanupTests(unittest.TestCase):
             with self.subTest(cleanup=cleanup_type.__name__):
                 path = self.root / (cleanup_type.__name__ + '.sqlite')
                 opened = []
-                def capture(path):
-                    db = real_connect(path)
+                def capture(*args):
+                    db = real_connect(*args)
                     opened.append(db)
                     return db
                 error = cleanup_type('stage cleanup')
@@ -345,8 +426,8 @@ class StorageCleanupTests(unittest.TestCase):
                 with self.subTest(operation=operation, cleanup=cleanup_type.__name__):
                     path = self.root / (operation + cleanup_type.__name__)
                     opened = []
-                    def capture(path):
-                        db = real_connect(path)
+                    def capture(*args):
+                        db = real_connect(*args)
                         opened.append(db)
                         return db
                     error = cleanup_type('new stage cleanup failure')

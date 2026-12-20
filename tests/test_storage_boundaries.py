@@ -154,6 +154,102 @@ class StorageBoundaryTests(unittest.TestCase):
         self.assertEqual(sidecar.read_bytes(), hot_journal)
         self.assert_no_staging()
 
+    def test_replaced_private_stage_is_neither_published_nor_cleaned_up(self):
+        connect = sqlite3.connect
+        sync = sqlite_store._fsync_directory
+        for phase in ("built", "published"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(dir=self.root) as folder:
+                root = Path(folder)
+                path, other = root / "new", root / "existing"
+                with initialize(other) as ledger:
+                    ledger.execute(encode(create()))
+                image = other.read_bytes()
+                replaced = []
+
+                def swap():
+                    stage, = root.glob(".artifact-ledger-init-*/ledger.sqlite")
+                    other.replace(stage)
+                    replaced.append(stage)
+
+                class SwapOnClose(sqlite3.Connection):
+                    def close(self):
+                        super().close()
+                        swap()
+
+                def build(database, *args, **kwargs):
+                    if ".artifact-ledger-init-" in str(database):
+                        kwargs["factory"] = SwapOnClose
+                    return connect(database, *args, **kwargs)
+
+                def after_publish(directory):
+                    sync(directory)
+                    swap()
+
+                hook = (patch.object(sqlite3, "connect", side_effect=build) if phase == "built"
+                        else patch.object(sqlite_store, "_fsync_directory", side_effect=after_publish))
+                with hook:
+                    self.assert_error("IO_ERROR", lambda: initialize(path).close())
+                self.assertEqual(len(replaced), 1)
+                self.assertEqual(replaced[0].read_bytes(), image)
+                self.assertEqual(path.exists(), phase == "published")
+                if path.exists():
+                    with open_ledger(path) as ledger:
+                        self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)
+
+    def test_unreadable_sidecar_name_is_not_a_free_target(self):
+        inspect = os.lstat
+        for suffix in ("-journal", "-wal", "-shm"):
+            with self.subTest(suffix=suffix):
+                target = self.root / ("check" + suffix)
+
+                def fail(path, *args, **kwargs):
+                    if os.fspath(path) == str(target) + suffix:
+                        raise PermissionError("cannot check recovery file")
+                    return inspect(path, *args, **kwargs)
+
+                with patch.object(os, "lstat", side_effect=fail):
+                    self.assert_error("IO_ERROR", lambda: initialize(target).close())
+                self.assertFalse(target.exists())
+                self.assert_no_staging()
+
+    def test_replacement_at_sqlite_reopen_keeps_hot_journal(self):
+        donor = self.root / "donor"
+        replacement = self.root / "other"
+        sidecar = Path(str(self.path) + "-journal")
+        with initialize(donor) as ledger:
+            ledger.execute(encode(create()))
+        db = sqlite3.connect(donor, isolation_level=None)
+        try:
+            db.execute("PRAGMA cache_size=1")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE records SET data=zeroblob(100000)")
+            hot = Path(str(donor) + "-journal").read_bytes()
+            self.assertEqual(hot[:8], bytes.fromhex("d9d505f920a163d7"))
+            image = donor.read_bytes()
+        finally:
+            db.close()
+        replacement.write_bytes(image)
+        connect = sqlite3.connect
+        opened = []
+
+        def replace(database, *args, **kwargs):
+            if str(database) != self.path.as_uri() + "?mode=rw":
+                return connect(database, *args, **kwargs)
+            replacement.replace(self.path)
+            sidecar.write_bytes(hot)
+            opened.append(connect(database, *args, **kwargs))
+            return opened[-1]
+
+        with patch.object(sqlite3, "connect", side_effect=replace):
+            self.assert_error("IO_ERROR", lambda: initialize(self.path).close())
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+        self.assertTrue(sidecar.exists(), "reopened a different database and consumed its journal")
+        self.assertEqual(sidecar.read_bytes(), hot)
+        self.assertEqual(self.path.read_bytes(), image)
+        self.assert_no_staging()
+
     def test_legitimate_writer_journal_after_publication_is_not_removed(self):
         sync = sqlite_store._fsync_directory
         ready, release = threading.Event(), threading.Event()
@@ -242,7 +338,7 @@ class StorageBoundaryTests(unittest.TestCase):
 
     def test_cleanup_failure_does_not_replace_publication_conflict(self):
         real_link = os.link
-        cleanup = tempfile.TemporaryDirectory.cleanup
+        cleanup = Path.rmdir
 
         def competitor(source, target):
             Path(target).write_bytes(b"other owner's file")
@@ -253,19 +349,19 @@ class StorageBoundaryTests(unittest.TestCase):
             raise OSError("cleanup failure")
 
         with patch.object(sqlite_store.os, "link", side_effect=competitor), \
-                patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup_then_fail):
+                patch.object(Path, "rmdir", cleanup_then_fail):
             self.assert_error("IDENTITY_CONFLICT", lambda: initialize(self.path))
         self.assertEqual(self.path.read_bytes(), b"other owner's file")
         self.assert_no_staging()
 
     def test_cleanup_failure_after_publication_preserves_complete_target(self):
-        cleanup = tempfile.TemporaryDirectory.cleanup
+        cleanup = Path.rmdir
 
         def cleanup_then_fail(temporary):
             cleanup(temporary)
             raise OSError("cleanup failure")
 
-        with patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup_then_fail):
+        with patch.object(Path, "rmdir", cleanup_then_fail):
             self.assert_error("IO_ERROR", lambda: initialize(self.path))
         with open_ledger(self.path) as ledger:
             self.assertEqual(ledger.verify()["counts"]["artifacts"], 0)

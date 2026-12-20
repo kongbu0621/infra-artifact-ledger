@@ -260,6 +260,80 @@ class StorageCleanupTests(unittest.TestCase):
                     with open_ledger(target) as ledger:
                         self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
 
+    def test_open_keeps_the_original_journal_directory_before_recovery(self):
+        live, saved = self.root / 'live', self.root / 'saved'
+        live.mkdir()
+        path, journal = live / 'db', live / 'db-journal'
+        initialize(path).close()
+        db = sqlite3.connect(path, isolation_level=None)
+        try:
+            db.execute('PRAGMA cache_size=1')
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE pending(data BLOB)')
+            db.execute('INSERT INTO pending VALUES(zeroblob(100000))')
+            image, hot = path.read_bytes(), journal.read_bytes()
+            self.assertEqual(hot[:8], bytes.fromhex('d9d505f920a163d7'))
+        finally:
+            db.close()
+        path.write_bytes(image)
+        run = subprocess.run
+
+        def move_after_header(*args, **kwargs):
+            result = run(*args, **kwargs)
+            live.rename(saved)
+            live.mkdir()
+            os.link(saved / 'db', path)
+            journal.write_bytes(hot)
+            return result
+
+        with patch.object(subprocess, 'run', side_effect=move_after_header):
+            with self.assertRaises(LedgerError) as caught:
+                open_ledger(path).close()
+        self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                         ('IO_ERROR', 'not_applicable'))
+        self.assertTrue(path.samefile(saved / 'db'))
+        self.assertEqual(path.read_bytes(), image)
+        self.assertEqual(journal.read_bytes(), hot)
+        # Deliberately select the new location. Its own recovery must still work.
+        (saved / 'db').unlink()
+        with open_ledger(path) as recovered:
+            self.assertEqual(recovered.verify()['counts']['artifacts'], 0)
+        self.assertFalse(journal.exists())
+
+    def test_same_name_and_main_file_do_not_authorize_a_new_journal_directory(self):
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                live, saved = self.root / str(fresh), self.root / ('old-' + str(fresh))
+                live.mkdir()
+                path = live / 'db'
+                if not fresh:
+                    initialize(path).close()
+                with (initialize if fresh else open_ledger)(path) as ledger:
+                    live.rename(saved)
+                    live.mkdir()
+                    os.link(saved / 'db', path)
+                    self.assertTrue(path.samefile(saved / 'db'))
+                    trace = []
+                    db = ledger._db
+                    db.set_trace_callback(trace.append)
+                    try:
+                        with self.assertRaises(LedgerError) as read:
+                            ledger.verify()
+                        with self.assertRaises(LedgerError) as write:
+                            ledger.execute(wire(create()))
+                    finally:
+                        db.set_trace_callback(None)
+                    self.assertEqual((read.exception.code, read.exception.commit_state),
+                                     ('IO_ERROR', 'not_applicable'))
+                    self.assertEqual((write.exception.code, write.exception.commit_state),
+                                     ('IO_ERROR', 'not_committed'))
+                    self.assertEqual(trace, [])
+                    path.unlink()
+                    live.rmdir()
+                    saved.rename(live)
+                    self.assertEqual(ledger.verify()['counts']['artifacts'], 0)
+                    self.assertFalse(ledger.execute(wire(create()))['replayed'])
+
     def test_directory_switch_at_transaction_end_retains_the_durable_outcome(self):
         for action in ('read', 'write', 'replay'):
             with self.subTest(action=action):

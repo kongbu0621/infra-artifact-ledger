@@ -91,6 +91,12 @@ def _run_with_outputs(args, pending):
         try:
             requested = path_value(args.db)
             database = requested.parent.resolve() / requested.name
+            try:
+                selection = DatabaseBinding.capture(requested, database)
+            except FileNotFoundError:
+                selection = None
+            except OSError as exc:
+                raise c.LedgerError('IO_ERROR', 'database identity unavailable') from exc
             resolved = database.resolve()
             protected = {str(resolved) + suffix for suffix in ('', '-journal', '-wal', '-shm')}
             outputs = tuple(Output(value) for value in destinations)
@@ -103,13 +109,8 @@ def _run_with_outputs(args, pending):
                 seen.add(key)
         except (OSError, RuntimeError) as exc:
             raise c.LedgerError('INVALID_INPUT', 'cannot resolve output path') from exc
-        try:
-            original = database.lstat()
-        except FileNotFoundError as exc:
-            raise c.LedgerError('NOT_FOUND', 'database does not exist') from exc
-        except OSError as exc:
-            raise c.LedgerError('IO_ERROR', 'database identity unavailable') from exc
-        selection = DatabaseBinding(requested, database, original)
+        if selection is None:
+            raise c.LedgerError('NOT_FOUND', 'database does not exist')
         for output in outputs:
             output.source = selection
         ledger = open_ledger(requested, selection=selection)
@@ -128,6 +129,8 @@ def _run_with_outputs(args, pending):
         # Track this call's failure, not an exception handled by its caller.
         try:
             ledger.close()
+            if primary is None:
+                ledger._check_location()
         except BaseException as exc:
             if primary is not None:
                 primary.add_note('Ledger close also failed: ' + type(exc).__name__)

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from functools import lru_cache
+from typing import NamedTuple
 
 from .errors import LedgerError
 from ._checkpoints import checkpoint
@@ -119,20 +120,35 @@ def _check_sidecars(path):
         raise LedgerError("UNSUPPORTED_PROFILE" if code == "UNSUPPORTED_FORMAT" else code, message)
 
 
-def _check_database(requested, target, expected):
-    # SQLite uses the resolved filename. Keep the caller's name bound too,
-    # so switching a directory symlink cannot silently route writes to its old DB.
-    try:
-        if requested.resolve(strict=True) != target:
-            raise OSError("The database path now resolves to another location.")
-    except RuntimeError as error:
-        raise OSError("Cannot resolve the database path.") from error
-    _same_file(target, expected)
+class DatabaseSelection(NamedTuple):
+    """One caller path, resolved database and actual SQLite journal directory."""
 
+    requested: Path
+    target: Path
+    identity: os.stat_result
+    directory: os.stat_result
 
-def _check_binding(requested, target, expected):
-    _check_database(requested, target, expected)
-    _check_sidecars(target)
+    @classmethod
+    def capture(cls, requested, target):
+        directory = target.parent.stat()
+        return cls(requested, target, target.lstat(), directory)
+
+    def check(self):
+        # A new directory at the same name can contain a hard link to the
+        # original database and a different set of recovery files.
+        try:
+            if self.requested.resolve(strict=True) != self.target:
+                raise OSError("The database path now resolves to another location.")
+        except RuntimeError as error:
+            raise OSError("Cannot resolve the database path.") from error
+        if not os.path.samestat(self.target.parent.stat(), self.directory):
+            raise OSError("The database directory changed.")
+        if not os.path.samestat(self.target.lstat(), self.identity):
+            raise OSError("The database file changed.")
+
+    def check_binding(self):
+        self.check()
+        _check_sidecars(self.target)
 
 
 def _preflight(path, expected):
@@ -244,17 +260,18 @@ class SQLiteStore:
             try:
                 # SQLite looks up recovery files beside the resolved main file.
                 target = requested.resolve(strict=True)
-                expected = target.stat(follow_symlinks=False)
+                selection = DatabaseSelection.capture(requested, target)
             except FileNotFoundError as error:
                 raise LedgerError("NOT_FOUND", "Database path does not exist.") from error
         else:
             # Initialization and CLI output checks already selected a file.
             # Do not adopt a different hot database before the first PRAGMA.
-            target, expected = selection
-            _check_database(requested, target, expected)
-        binding = requested, target, expected
-        _preflight(target, expected)
-        _check_binding(*binding)
+            if requested != selection.requested:
+                raise OSError("The selected database request changed.")
+            selection.check()
+        target = selection.target
+        _preflight(target, selection.identity)
+        selection.check_binding()
         connection = None
         try:
             # URI mode=rw avoids implicitly creating a database after a race.
@@ -262,13 +279,13 @@ class SQLiteStore:
                                          timeout=5.0, isolation_level=None)
             # A first read can roll back a hot journal. Check the published
             # identity again after opening, before SQLite reads any pages.
-            _check_binding(*binding)
-            store = cls(connection, binding=binding)
+            selection.check_binding()
+            store = cls(connection, binding=selection)
             store.execute("PRAGMA foreign_keys=ON")
             store.execute("PRAGMA busy_timeout=5000")
             store.validate_live_format()
             store.execute("PRAGMA synchronous=FULL")
-            _check_binding(*binding)
+            selection.check_binding()
             return store
         except BaseException as error:
             if connection is not None:
@@ -321,7 +338,8 @@ class SQLiteStore:
             except FileExistsError as error:
                 raise LedgerError("IDENTITY_CONFLICT", "Database target already exists; it will not be overwritten.") from error
         _same_file(target, published_stat)
-        result = cls.connect(target, selection=(parent / target.name, published_stat))
+        selection = DatabaseSelection(target, parent / target.name, published_stat, directory)
+        result = cls.connect(target, selection=selection)
         try:
             result.check_database()
         except BaseException as error:
@@ -368,14 +386,14 @@ class SQLiteStore:
         # A live handle may outlast a file replacement or a schema change.
         # Private builds and already isolated snapshot copies have no binding.
         if self._binding is not None:
-            _check_binding(*self._binding)
+            self._binding.check_binding()
         self.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         if self._binding is not None:
             self.validate_live_format()
 
     def check_database(self):
         if self._binding is not None:
-            _check_database(*self._binding)
+            self._binding.check()
 
     def commit(self):
         self.execute("COMMIT")

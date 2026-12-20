@@ -102,6 +102,13 @@ class Ledger:
         except Exception as error:
             raise _error(error, "not_applicable") from error
 
+    def _check_location(self):
+        # Path metadata remains available to the CLI after connection close.
+        try:
+            self._store.check_database()
+        except OSError as error:
+            raise LedgerError("IO_ERROR", "The selected database location changed.", "not_applicable") from error
+
     @contextmanager
     def _read(self):
         began = False
@@ -110,7 +117,7 @@ class Ledger:
             self._store.begin()
             try:
                 yield
-                self._store.check_database()
+                self._check_location()
             except BaseException as primary:
                 # Give an interrupted ROLLBACK the same cleanup path on a
                 # failed lookup as on a hit, without replacing the read error.
@@ -121,7 +128,7 @@ class Ledger:
                     BaseException.add_note(primary, "Initial read transaction cleanup failed.")
                 raise
             self._store.rollback()
-            self._store.check_database()
+            self._check_location()
         except BaseException as error:
             if began:
                 try:
@@ -393,10 +400,10 @@ class Ledger:
                 # later content corruption or releasing the lock fails.
                 committed = True
                 self._check_replay(request, metadata, supplied, previous)
-                self._store.check_database()
+                self._check_location()
                 self._store.rollback()
                 began = False
-                self._store.check_database()
+                self._check_location()
                 return self._success(previous, replayed=True)
             current = self._metadata()
             self._verify_indexes(current)
@@ -421,13 +428,13 @@ class Ledger:
             for historical_record in historical_ops:
                 self._store.insert_operation(historical_record)
             self._store.insert_operation(operation_record)
-            self._store.check_database()
+            self._check_location()
             committing = True
             self._store.commit()
             committed = True
             # COMMIT can wait while the caller's name is redirected. Preserve
             # the confirmed outcome and original receipt if the name changed.
-            self._store.check_database()
+            self._check_location()
             return self._success(operation_record)
         except BaseException as error:
             if not isinstance(error, Exception):

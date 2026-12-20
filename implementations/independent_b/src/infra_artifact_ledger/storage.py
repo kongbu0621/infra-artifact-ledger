@@ -107,10 +107,16 @@ def _check_sidecars(path):
 class DatabaseBinding:
     """Retain both the caller's name and SQLite's journal location."""
 
-    def __init__(self, requested, target, identity):
+    def __init__(self, requested, target, identity, directory):
         self.requested = requested
         self.target = target
         self.identity = identity
+        self.directory = directory
+
+    @classmethod
+    def capture(cls, requested, target):
+        directory = target.parent.stat()
+        return cls(requested, target, target.lstat(), directory)
 
     def check(self, *, sidecars=False):
         # A redirected directory can contain a hard link to the same inode
@@ -119,7 +125,7 @@ class DatabaseBinding:
             parent = self.requested.parent.resolve(strict=True)
         except (OSError, RuntimeError) as exc:
             raise OSError('database directory unavailable') from exc
-        if parent != self.target.parent:
+        if parent != self.target.parent or not os.path.samestat(self.directory, parent.stat()):
             raise OSError('database directory changed')
         require_same_file(self.target, self.identity)
         if sidecars:
@@ -272,7 +278,7 @@ def initialize_connection(path):
             with _link_from_fd(pin, path, identity) as directory:
                 published = True
                 sync_directory(directory)
-        binding = DatabaseBinding(path, parent / path.name, built)
+        binding = DatabaseBinding(path, parent / path.name, built, identity)
         opened = connect(binding)
     except FileExistsError as exc:
         primary = c.LedgerError('IDENTITY_CONFLICT', 'database target exists')
@@ -313,7 +319,7 @@ def open_connection(path, selection=None):
     try:
         if selection is None:
             target = path.parent.resolve(strict=True) / path.name
-            selection = DatabaseBinding(path, target, target.lstat())
+            selection = DatabaseBinding.capture(path, target)
         elif selection.requested != path:
             raise OSError('database request changed')
         return connect(selection), selection

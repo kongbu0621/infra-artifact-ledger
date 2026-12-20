@@ -19,6 +19,7 @@ from ._publication import link_file, owned
 from .errors import EXIT_CODES, LedgerError
 from .fingerprint import canonical_bytes, digest_bytes
 from .service import initialize, _open as open_ledger
+from .sqlite_store import DatabaseSelection
 from .validation import (
     MAX_BLOB, MAX_DESCRIPTOR, MAX_JSON, MAX_PACKAGE, MAX_PAYLOAD,
     parse_json, validate_operation_query, validate_request, validate_stable_id,
@@ -112,12 +113,7 @@ class _Output:
 
     def check(self):
         if self.source is not None:
-            requested, selected, original = self.source
-            try:
-                if requested.resolve(strict=True) != selected or not os.path.samestat(selected.lstat(), original):
-                    raise OSError("Database selection changed during output.")
-            except RuntimeError as error:
-                raise OSError("Cannot resolve the selected database.") from error
+            self.source.check()
         if (not os.path.samestat(self.requested.parent.stat(), self.directory)
                 or not os.path.samestat(self.path.parent.stat(), self.directory)):
             raise OSError("Output directory changed.")
@@ -140,6 +136,11 @@ def _check_output_paths(database, *outputs):
     try:
         requested = Path(database).absolute()
         selected = requested.resolve()
+        try:
+            source = DatabaseSelection.capture(requested, selected)
+        except FileNotFoundError:
+            # Still diagnose conflicting output names before a missing source.
+            source = None
         database_paths = {requested, selected}
         reserved = {Path(str(path) + suffix).resolve()
                     for path in database_paths for suffix in ("", "-journal", "-wal", "-shm")}
@@ -152,12 +153,10 @@ def _check_output_paths(database, *outputs):
             if key in seen:
                 raise LedgerError("INVALID_INPUT", "Package and descriptor outputs must be different paths.")
             seen.add(key)
-        try:
-            original = selected.lstat()
-        except FileNotFoundError as error:
-            raise LedgerError("NOT_FOUND", "Database path does not exist.") from error
+        if source is None:
+            raise LedgerError("NOT_FOUND", "Database path does not exist.")
         for output in targets:
-            output.source = requested, selected, original
+            output.source = source
         return targets
     except RuntimeError as error:
         raise LedgerError("INVALID_INPUT", "Output or database path contains a symlink loop.") from error
@@ -372,8 +371,8 @@ def _dispatch_command(args, pending):
         elif args.command == "read-blob":
             outputs = _check_output_paths(args.db, args.output)
         if outputs:
-            requested, target, identity = outputs[0].source
-            handle = open_ledger(requested, selection=(target, identity))
+            source = outputs[0].source
+            handle = open_ledger(source.requested, selection=source)
         else:
             handle = initialize(args.db) if args.command == "init" else open_ledger(args.db)
         for output in outputs:
@@ -412,6 +411,8 @@ def _dispatch_command(args, pending):
         if handle is not None:
             try:
                 handle.close()
+                if error is None:
+                    handle._check_location()
             except BaseException as caught:
                 if error is None:
                     error = caught

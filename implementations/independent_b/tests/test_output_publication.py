@@ -32,6 +32,96 @@ class OutputPublicationTests(unittest.TestCase):
             tokens = ['export', '--db', self.db, '--package', directory/'package', '--descriptor', directory/'descriptor']
         return cli.parser().parse_args(list(map(str, tokens)))
 
+    def test_export_keeps_the_database_directory_through_open_and_final_reread(self):
+        for phase in ('destinations', 'open', 'reread'):
+            with self.subTest(phase=phase):
+                root = self.root / phase
+                live, saved = root / 'live', root / 'saved'
+                live.mkdir(parents=True)
+                db = live / 'db'
+                initialize(db).close()
+                before = db.read_bytes()
+                package, descriptor = root / 'pkg', root / 'desc'
+                args = ['export', '--db', str(db), '--package', str(package),
+                        '--descriptor', str(descriptor)]
+                if phase == 'destinations':
+                    owner, name = cli.Output, '__init__'
+                elif phase == 'open':
+                    owner, name = cli, 'open_ledger'
+                else:
+                    owner, name = os, 'pread'
+                original = getattr(owner, name)
+
+                def move(*args, **kwargs):
+                    if not saved.exists():
+                        live.rename(saved)
+                        live.mkdir()
+                        os.link(saved / 'db', db)
+                    return original(*args, **kwargs)
+
+                with patch.object(owner, name, new=move):
+                    with self.assertRaises(LedgerError) as caught:
+                        cli.run(cli.parser().parse_args(args))
+                self.assertEqual((caught.exception.code, caught.exception.commit_state),
+                                 ('IO_ERROR', 'not_applicable'))
+                self.assertTrue(db.samefile(saved / 'db'))
+                self.assertEqual(db.read_bytes(), before)
+                for path in (package, descriptor):
+                    self.assertEqual(path.exists(), phase == 'reread')
+
+    def test_cli_checks_the_database_after_close_without_losing_committed_receipts(self):
+        for action in ('init', 'verify', 'write', 'replay'):
+            with self.subTest(action=action):
+                root = self.root / action
+                root.mkdir()
+                db, saved, other = root / 'db', root / 'saved', root / 'other'
+                initialize(other).close()
+                before = other.read_bytes()
+                request = create()
+                raw = wire(request)
+                if action != 'init':
+                    with initialize(db) as initial:
+                        if action == 'replay':
+                            initial.execute(raw)
+                command = 'write' if action == 'replay' else action
+                args = [command, '--db', str(db)]
+                if command == 'write':
+                    (root / 'request').write_bytes(raw)
+                    args += ['--request', str(root / 'request')]
+                name = 'initialize' if command == 'init' else 'open_ledger'
+                original = getattr(cli, name)
+
+                def open_then_switch(*args, **kwargs):
+                    ledger = original(*args, **kwargs)
+                    close = ledger.close
+
+                    def release():
+                        close()
+                        db.rename(saved)
+                        other.rename(db)
+
+                    ledger.close = release
+                    return ledger
+
+                with patch.object(cli, name, side_effect=open_then_switch):
+                    with self.assertRaises(LedgerError) as caught:
+                        cli.run(cli.parser().parse_args(args))
+                error = caught.exception
+                state = 'committed' if command == 'write' else 'not_applicable'
+                self.assertEqual((error.code, error.commit_state), ('IO_ERROR', state))
+                self.assertEqual(db.read_bytes(), before)
+                with open_ledger(saved) as ledger:
+                    self.assertEqual(ledger.verify()['counts']['artifacts'], int(command == 'write'))
+                    if command == 'write':
+                        names = ('idempotency_scope_ref', 'operation_kind', 'idempotency_key')
+                        lookup = ledger.get_operation(*(request[key] for key in names))
+                        record = lookup['idempotency_record']
+                        self.assertEqual(error.details, {key: record[key] for key in
+                                                        (*names, 'result_ref', 'recorded_at')})
+                        retried = ledger.execute(raw)
+                        self.assertTrue(retried['replayed'])
+                        self.assertEqual(retried['recorded_at'], record['recorded_at'])
+
     def test_changed_export_source_is_rejected_before_sqlite_recovers_another_database(self):
         for redirect in (True, False):
             with self.subTest(redirect=redirect):

@@ -68,6 +68,13 @@ class Ledger:
                 raise
             BaseException.add_note(value, 'Ledger connection cleanup also failed.')
 
+    def _check_location(self):
+        # This also works after the CLI releases the SQLite connection.
+        try:
+            self._binding.check()
+        except OSError as exc:
+            raise c.LedgerError('IO_ERROR', 'database location unavailable') from exc
+
     def _end_view(self, *, read_failed=False):
         try:
             self._db.execute('ROLLBACK')
@@ -100,7 +107,7 @@ class Ledger:
             started = True
             storage.validate_format(self._db)
             yield
-            self._binding.check()
+            self._check_location()
         except BaseException as error:
             try:
                 if started:
@@ -110,7 +117,7 @@ class Ledger:
             raise
         else:
             self._end_view()
-            self._binding.check()
+            self._check_location()
 
     def _objects(self):
         objects = {}
@@ -367,10 +374,10 @@ class Ledger:
                     raise
                 for identity in blob_ids:
                     self._blob(identity)
-                self._binding.check()
+                self._check_location()
                 self._db.execute('ROLLBACK')
                 started = False
-                self._binding.check()
+                self._check_location()
                 return _response(original, True)
             original = None
             now = _now()
@@ -438,13 +445,13 @@ class Ledger:
                 if key not in operations:
                     self._db.execute('INSERT INTO b_operations VALUES (?,?,?,?)', (*key, c.encode(item)))
             response = _response(op, False)
-            self._binding.check()
+            self._check_location()
             attempted_commit = True
             self._db.execute('COMMIT')
             committed = True
             started = False
             # A path change during COMMIT cannot undo a confirmed write.
-            self._binding.check()
+            self._check_location()
             return response
         except BaseException as exc:
             if not isinstance(exc, Exception):

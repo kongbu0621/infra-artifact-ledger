@@ -485,13 +485,24 @@ class SQLiteStore:
     def matches_metadata(self, sample):
         # A previous transaction conveys no authority over this one. Reread
         # both projections in full. Their row arities (3 and 5) are distinct.
-        expected = iter(sample)
-        for query in (_RECORD_ROWS, _OPERATION_ROWS):
-            for row in self.execute(query):
-                checkpoint()
-                if row != next(expected, None):
-                    return False
-        return next(expected, None) is None
+        # The connection is thread-bound. During this scan only, decode TEXT
+        # directly in the strict UTF-8 codec, without a Python call per cell.
+        # BLOB values remain bytes and cannot match the original text.
+        factory = self.connection.text_factory
+        try:
+            if factory is _sql_text:
+                self.connection.text_factory = bytes.decode
+            expected = iter(sample)
+            for query in (_RECORD_ROWS, _OPERATION_ROWS):
+                for row in self.execute(query):
+                    checkpoint()
+                    if row != next(expected, None):
+                        return False
+            return next(expected, None) is None
+        except UnicodeDecodeError as error:
+            raise LedgerError("INTEGRITY_FAILURE", "Stored SQL text is not valid UTF-8.") from error
+        finally:
+            self.connection.text_factory = factory
 
     def operation_records(self, sample=None):
         for row in self.execute(_OPERATION_ROWS):

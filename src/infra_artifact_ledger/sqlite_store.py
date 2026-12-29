@@ -269,12 +269,17 @@ def _native_text_failure(error, rows):
 class MetadataSample:
     """Capture immutable SQL values during one full validation, never payloads."""
 
-    MAX_CHARACTERS = 1024 * 1024
-    MAX_ROWS = 4096
+    # Bound container count and text separately. Compact columns can use
+    # more characters without increasing the former worst-case text budget.
+    # This counts code units conservatively, not total Python heap bytes.
+    MAX_ROWS = 6144
+    MAX_CHARACTERS = 3 * 1024 * 1024
+    MAX_TEXT_UNITS = 4 * 1024 * 1024
 
     def __init__(self):
         self.rows = []
         self.remaining = self.MAX_CHARACTERS
+        self.text_units = self.MAX_TEXT_UNITS
 
     def add(self, row):
         if self.rows is None:
@@ -284,7 +289,10 @@ class MetadataSample:
             self.rows = None
             return
         self.remaining -= sum(map(len, row))
-        if self.remaining < 0:
+        # One non-ASCII character can widen an entire string, but it
+        # cannot widen the separately allocated fields in this row.
+        self.text_units -= sum(len(value) * (1 if value.isascii() else 4) for value in row)
+        if self.remaining < 0 or self.text_units < 0:
             self.rows = None
             return
         self.rows.append(row)

@@ -248,6 +248,24 @@ _RECORD_ROWS = "SELECT id,kind,data FROM records ORDER BY id"
 _OPERATION_ROWS = "SELECT scope,kind,key,result_ref,data FROM operations"
 
 
+# CPython's native TEXT decoder reports malformed UTF-8 as an adapter
+# OperationalError, without a SQLite result code. Keep the explicit codec
+# on other runtimes, and when the caller has supplied a row factory.
+def _comparison_decoder(connection):
+    if (sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12)
+            and type(connection) is sqlite3.Connection and connection.row_factory is None):
+        return str
+    return bytes.decode
+
+
+def _native_text_failure(error, rows):
+    # Only CPython's adapter error has this prefix and no SQLite result
+    # code. Do not include the message in the diagnosis: it quotes the data.
+    return (type(rows) is sqlite3.Cursor and rows.row_factory is None
+            and not hasattr(error, "sqlite_errorcode")
+            and str(error).startswith("Could not decode to UTF-8 column '"))
+
+
 class MetadataSample:
     """Capture immutable SQL values during one full validation, never payloads."""
 
@@ -485,20 +503,32 @@ class SQLiteStore:
     def matches_metadata(self, sample):
         # A previous transaction conveys no authority over this one. Reread
         # both projections in full. Their row arities (3 and 5) are distinct.
-        # The connection is thread-bound. During this scan only, decode TEXT
-        # directly in the strict UTF-8 codec, without a Python call per cell.
-        # BLOB values remain bytes and cannot match the original text.
+        # This handle is thread-bound. Only the comparison may use the
+        # native decoder. BLOBs still arrive as bytes and cannot match TEXT.
         factory = self.connection.text_factory
+        decoder = _comparison_decoder(self.connection) if factory is _sql_text else factory
         try:
-            if factory is _sql_text:
-                self.connection.text_factory = bytes.decode
+            self.connection.text_factory = decoder
             expected = iter(sample)
+            end = object()
             for query in (_RECORD_ROWS, _OPERATION_ROWS):
-                for row in self.execute(query):
-                    checkpoint()
-                    if row != next(expected, None):
-                        return False
-            return next(expected, None) is None
+                # Tracebacks may retain the iterator after rollback. Finish
+                # this statement before any error reaches the caller.
+                with owned(self.execute(query), sqlite3.Cursor.close) as rows:
+                    while True:
+                        try:
+                            row = next(rows, end)
+                        except sqlite3.OperationalError as error:
+                            # Execute and checkpoint faults stay outside this handler.
+                            if factory is not _sql_text or decoder is not str or not _native_text_failure(error, rows):
+                                raise
+                            raise LedgerError("INTEGRITY_FAILURE", "Stored SQL text is not valid UTF-8.") from None
+                        if row is end:
+                            break
+                        checkpoint()
+                        if row != next(expected, end):
+                            return False
+            return next(expected, end) is end
         except UnicodeDecodeError as error:
             raise LedgerError("INTEGRITY_FAILURE", "Stored SQL text is not valid UTF-8.") from error
         finally:

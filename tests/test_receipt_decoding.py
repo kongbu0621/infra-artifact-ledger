@@ -2,6 +2,7 @@
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -42,6 +43,14 @@ class ReceiptDecodingTests(unittest.TestCase):
             peer.rollback()
 
     def test_decoder_scope_and_unmodified_iteration(self):
+        expected = str if sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12) else bytes.decode
+        self.check_decoder(expected)
+
+    def test_explicit_codec_keeps_original_scan(self):
+        with patch.object(store, '_comparison_decoder', return_value=bytes.decode):
+            self.check_decoder(bytes.decode)
+
+    def check_decoder(self, expected):
         saved = self.path.read_bytes()
         count = len(self.ledger._operation_rows)
         calls = []
@@ -52,7 +61,7 @@ class ReceiptDecodingTests(unittest.TestCase):
         ticks = []
         with patch.object(self.sql, 'execute', trace), checkpoint_scope(lambda: ticks.append(1)):
             self.assertEqual(self.read(), self.expected)
-        self.assertEqual([q for q, fn in calls if fn is bytes.decode],
+        self.assertEqual([q for q, fn in calls if fn is expected],
                          [store._RECORD_ROWS, store._OPERATION_ROWS])
         self.assertTrue(all(fn is store._sql_text for q, fn in calls
                             if q not in (store._RECORD_ROWS, store._OPERATION_ROWS)))
@@ -133,6 +142,92 @@ class ReceiptDecodingTests(unittest.TestCase):
             self.assertIsNone(self.ledger._operation_rows)
             self.released()
             self.assertEqual(self.read(), self.expected)
+
+    def test_failure_traceback_cannot_hold_an_active_statement(self):
+        changed = "UPDATE operations SET data=CAST(x'6100ff' AS TEXT) WHERE result_ref='artifact:other'"
+        self.assertEqual(self.db.execute(changed).rowcount, 1)
+        held = []
+        for decoder in (str, bytes.decode):
+            with patch.object(store, '_comparison_decoder', return_value=decoder):
+                try:
+                    self.sql.matches_metadata(self.ledger._operation_rows)
+                except LedgerError as error:
+                    self.assertEqual(error.code, 'INTEGRITY_FAILURE')
+                    held.append(error)
+                else:
+                    self.fail("failed scan accepted changed text")
+                self.assertIsNotNone(held[-1].__traceback__)
+                self.released()
+        self.assertEqual(len(held), 2)
+
+    def test_all_eight_columns_native_and_explicit(self):
+        # Independent tables keep constraints and key collisions out of the comparison.
+        with closing(sqlite3.connect(':memory:', isolation_level=None)) as db:
+            reader = store.SQLiteStore(db)
+            columns = {'records': ['id', 'kind', 'data'],
+                       'operations': ['scope', 'kind', 'key', 'result_ref', 'data']}
+            sample = []
+            for table, names in columns.items():
+                db.execute(f"CREATE TABLE {table} ({','.join(names)})")
+                row = tuple(f'{name}工😀\x00e\u0301' for name in names)
+                db.execute(f"INSERT INTO {table} VALUES ({','.join('?' for _ in names)})", row)
+                sample.append(row)
+            for decoder in (str, bytes.decode):
+                with patch.object(store, '_comparison_decoder', return_value=decoder):
+                    for table, names in columns.items():
+                        for name in names:
+                            for value in ("CAST(x'c0af' AS TEXT)", "CAST(x'00ff' AS TEXT)", "CAST(x'eda080' AS TEXT)",
+                                          f"CAST({name} AS BLOB)", "NULL", "7"):
+                                with self.subTest(column=(table, name), value=value, decoder=decoder):
+                                    db.execute('BEGIN')
+                                    try:
+                                        db.execute(f'UPDATE {table} SET {name}={value}')
+                                        if 'AS TEXT' in value:
+                                            with self.assertRaises(LedgerError) as caught:
+                                                reader.matches_metadata(sample)
+                                            self.assertEqual(caught.exception.code, 'INTEGRITY_FAILURE')
+                                            self.assertEqual(caught.exception.message, 'Stored SQL text is not valid UTF-8.')
+                                        else:
+                                            self.assertFalse(reader.matches_metadata(sample))
+                                        self.assertIs(db.text_factory, store._sql_text)
+                                    finally:
+                                        db.rollback()
+                                    self.assertTrue(reader.matches_metadata(sample))
+
+    def test_lookalike_fetch_errors_are_not_corruption(self):
+        msg = "Could not decode to UTF-8 column 'data' with text 'example'"
+        with closing(self.db.cursor()) as rows:
+            for code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_INTERRUPT):
+                error = sqlite3.OperationalError(msg)
+                error.sqlite_errorcode = code
+                self.assertFalse(store._native_text_failure(error, rows))
+            self.assertFalse(store._native_text_failure(sqlite3.OperationalError('read failed'), rows))
+            rows.row_factory = lambda cursor, row: row
+            self.assertFalse(store._native_text_failure(sqlite3.OperationalError(msg), rows))
+        for owner, name in ((self.sql, 'execute'), (store, 'checkpoint')):
+            real = getattr(owner, name)
+            def fail(*args):
+                if name == 'checkpoint' or args[0] == store._OPERATION_ROWS:
+                    raise sqlite3.OperationalError(msg)
+                return real(*args)
+            with patch.object(owner, name, fail), self.assertRaises(LedgerError) as caught:
+                self.read()
+            self.assertEqual((caught.exception.code, caught.exception.commit_state), ('IO_ERROR', 'not_applicable'))
+            self.released()
+            self.assertEqual(self.read(), self.expected)
+
+    def test_custom_row_factory_and_portable_fallback(self):
+        self.db.row_factory = lambda cursor, row: row
+        try:
+            self.assertIs(store._comparison_decoder(self.db), bytes.decode)
+            self.assertEqual(self.read(), self.expected)
+        finally:
+            self.db.row_factory = None
+        for version in [(3, 11, 0), (3, 13, 0)]:
+            with patch.object(store.sys, 'version_info', version):
+                self.assertIs(store._comparison_decoder(self.db), bytes.decode)
+                self.assertEqual(self.read(), self.expected)
+        self.released()
 
     def test_nondefault_decoder_is_preserved(self):
         seen = []

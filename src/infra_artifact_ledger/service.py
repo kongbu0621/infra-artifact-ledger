@@ -11,7 +11,7 @@ from ._checkpoints import CheckpointInterrupted, checkpoint
 from .fingerprint import canonical_bytes, request_fingerprint
 from .portable import decode_bundle, encode_bundle
 from .records import KINDS
-from .sqlite_store import SQLiteStore, reference_rows
+from .sqlite_store import MetadataSample, SQLiteStore, reference_rows
 from .validation import (MAX_BLOB, MAX_JSON, MAX_PAYLOAD, check_payload,
                          content_blob_refs, parse_json, validate_metadata,
                          validate_operation_query, validate_record, validate_request)
@@ -78,6 +78,7 @@ class Ledger:
 
     def __init__(self, store):
         self._store = store
+        self._operation_rows = None
 
     def __enter__(self):
         if self._store.closed:
@@ -97,6 +98,7 @@ class Ledger:
         return False
 
     def close(self):
+        self._operation_rows = None
         try:
             self._store.close()
         except Exception as error:
@@ -140,8 +142,8 @@ class Ledger:
                 raise
             raise _error(error, "not_applicable") from error
 
-    def _metadata(self):
-        metadata = self._store.metadata()
+    def _metadata(self, sample=None):
+        metadata = self._store.metadata() if sample is None else self._store.metadata(sample)
         try:
             validate_metadata(metadata)
         except LedgerError as error:
@@ -183,6 +185,7 @@ class Ledger:
 
     def get_operation(self, scope, kind, key):
         with self._read():
+            previous, self._operation_rows = self._operation_rows, None
             query = {"idempotency_scope_ref": scope, "operation_kind": kind, "idempotency_key": key}
             validate_operation_query(query)
             record = self._store.operation(scope, kind, key)
@@ -197,12 +200,21 @@ class Ledger:
                     if _tuple(stored) == (scope, kind, key):
                         raise LedgerError("INTEGRITY_FAILURE", "Operation lookup missed a stored receipt.")
                 raise LedgerError("NOT_FOUND", "No successful operation with this identity was found.")
-            # Metadata integrity is checked, but deliberately no Blob is read.
-            self._metadata()
+            # Only the validation of byte-for-byte unchanged metadata is
+            # reusable. The operation, result and response are always fresh.
+            if previous is None or not self._store.matches_metadata(previous):
+                previous = None
+                sample = MetadataSample()
+                self._metadata(sample)
+                if sample.rows is not None:
+                    previous = tuple(sample.rows)
             if _tuple(record) != (scope, kind, key):
                 raise LedgerError("INTEGRITY_FAILURE", "Operation identity differs from its stored index.")
             result = self._record(_RESULT_KIND[kind], record["result_ref"])
-            return _response_size({"idempotency_record": record, "result": result})
+            response = _response_size({"idempotency_record": record, "result": result})
+        # Publish only after successful rollback and final location checks.
+        self._operation_rows = previous
+        return response
 
     def _blob(self, record):
         try:
@@ -363,6 +375,7 @@ class Ledger:
 
     def execute(self, request_utf8, *, payloads=None, package=None, descriptor=None):
         """Validate immutable inputs, then recheck and commit one operation."""
+        self._operation_rows = None
         operation_record = None
         began = committing = committed = False
         try:

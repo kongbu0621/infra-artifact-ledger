@@ -242,6 +242,36 @@ def _sql_text(raw):
         raise LedgerError("INTEGRITY_FAILURE", "Stored SQL text is not valid UTF-8.") from error
 
 
+# These are the complete inputs to metadata(), including the lookup columns.
+# Keep the queries identical for the initial read and subsequent comparisons.
+_RECORD_ROWS = "SELECT id,kind,data FROM records ORDER BY id"
+_OPERATION_ROWS = "SELECT scope,kind,key,result_ref,data FROM operations"
+
+
+class MetadataSample:
+    """Capture immutable SQL values during one full validation, never payloads."""
+
+    MAX_CHARACTERS = 1024 * 1024
+    MAX_ROWS = 4096
+
+    def __init__(self):
+        self.rows = []
+        self.remaining = self.MAX_CHARACTERS
+
+    def add(self, row):
+        if self.rows is None:
+            return
+        if (len(self.rows) >= self.MAX_ROWS or type(row) is not tuple
+                or not all(type(value) is str for value in row)):
+            self.rows = None
+            return
+        self.remaining -= sum(map(len, row))
+        if self.remaining < 0:
+            self.rows = None
+            return
+        self.rows.append(row)
+
+
 class SQLiteStore:
     """One handle owns one thread-bound, explicitly controlled connection."""
 
@@ -452,11 +482,23 @@ class SQLiteStore:
             checkpoint()
             yield key.decode("ascii") if key is not None and key.isascii() else None
 
-    def operation_records(self):
-        for scope, kind, key, result_ref, raw in self.execute(
-            "SELECT scope,kind,key,result_ref,data FROM operations"
-        ):
+    def matches_metadata(self, sample):
+        # A previous transaction conveys no authority over this one. Reread
+        # both projections in full. Their row arities (3 and 5) are distinct.
+        expected = iter(sample)
+        for query in (_RECORD_ROWS, _OPERATION_ROWS):
+            for row in self.execute(query):
+                checkpoint()
+                if row != next(expected, None):
+                    return False
+        return next(expected, None) is None
+
+    def operation_records(self, sample=None):
+        for row in self.execute(_OPERATION_ROWS):
             checkpoint()
+            if sample is not None:
+                sample.add(row)
+            scope, kind, key, result_ref, raw = row
             record = self._decode(raw)
             if (scope, kind, key, result_ref) != (
                 record.get("idempotency_scope_ref"), record.get("operation_kind"),
@@ -465,10 +507,13 @@ class SQLiteStore:
                 raise LedgerError("INTEGRITY_FAILURE", "Stored operation index differs from its immutable record.")
             yield record
 
-    def metadata(self):
+    def metadata(self, sample=None):
         metadata = empty_metadata()
-        for identity, kind, raw in self.execute("SELECT id,kind,data FROM records ORDER BY id"):
+        for row in self.execute(_RECORD_ROWS):
             checkpoint()
+            if sample is not None:
+                sample.add(row)
+            identity, kind, raw = row
             if kind not in KINDS:
                 raise LedgerError("INTEGRITY_FAILURE", "Stored record has an unknown kind.")
             record = self._decode(raw)
@@ -476,7 +521,7 @@ class SQLiteStore:
                 raise LedgerError("INTEGRITY_FAILURE", "Stored owned identity index differs from its immutable record.")
             metadata[KINDS[kind][0]].append(record)
         try:
-            metadata["idempotency_records"] = sorted(self.operation_records(), key=lambda item: (
+            metadata["idempotency_records"] = sorted(self.operation_records(sample), key=lambda item: (
                 item["idempotency_scope_ref"], item["operation_kind"], item["idempotency_key"]))
         except (KeyError, TypeError) as error:
             raise LedgerError("INTEGRITY_FAILURE", "Stored operation metadata is invalid.") from error
